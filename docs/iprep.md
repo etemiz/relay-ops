@@ -71,5 +71,6 @@ rules, so every false positive remains recoverable.
 
 ## Files
 
-- `iprep/iprepd.py` — daemon + one-shot backfill (`--backfill`)
+- `iprep/iprepd.py` — daemon (`--once` for one poll cycle) + one-shot
+  backfill (`--backfill`)
 - `iprep/iprep_test.py` — derivation/blend/ledger tests (executable spec)

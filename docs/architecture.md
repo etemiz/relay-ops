@@ -1,9 +1,12 @@
 # Architecture
 
-relay-ops is a four-component defense stack for strfry relays. It was
-designed during (and hardened by) real connection-flood and spam attacks;
-the current production relays run the legacy single-process python
-policy this stack replaces.
+relay-ops is the defense stack for the strfry relays (nostr.mom and
+nos.lol). It was designed during (and hardened by) real connection-flood
+and spam attacks and now runs in production. Besides the core
+warden/discernd/wot/sim loop documented here, the full stack includes the
+network-level bansuite, the optional two-shard mux, the remote kind-1984
+bunker, and the long-term iprep ledger — see the top-level README for the
+component map.
 
 ```
               nostr clients
@@ -98,13 +101,17 @@ policy this stack replaces.
     category, score, ema, cost, batch event ids) and image finding;
     key = 8B BE ts + 8B BE ctr, pruned after score_log_days (30d).
     Joins with warden's feed traces for calibration audits.
+  - `reports`: raw incoming kind-1984 report ledger (who reported what,
+    tag type, whether the e-tag resolved); key = 8B BE ts + 8B BE ctr,
+    never pruned.
   - `meta`: `heartbeat` = `[ts u64][status u8]` (0 ok, 1 degraded,
-    2 down), `feed_cursor`.
+    2 down), `feed_cursor`, and one-time migration markers.
 
 ## Verdict semantics
 
 - `accept` -> stored; `reject` -> client-visible refusal with msg;
-  `shadowReject` -> client told OK, event dropped.
+  `shadowReject` (internal action; feed records it as `shadow`) -> event
+  dropped, client receives a visible `reject` with a message.
 - Order: valve (RAM) -> dedup replay -> strike ban -> comp2 force-shadow ->
   [WoT branch: high = per-npub limits, low = per-IP limits] -> ladder ->
   algo3 (similar-text MinHash/LSH with a
@@ -117,9 +124,11 @@ policy this stack replaces.
   splash; credit only to an existing npub row). adj force-shadow is
   tri-state (set only after `force_shadow_min_finishes` confirmed-low
   finishes, cleared on recovery, preserved by image findings).
-  Force-shadowed feed rows are re-offered to the scorer (bounded by
-  `force_rescore_max_count`) so a single bad sample cannot mute a fresh
-  sender permanently; adj_ip24 credit is hard-capped.
+  Force-shadowed and strike feed rows are re-offered to the scorer
+  (bounded by `force_rescore_max_count` and `force_rescore_per_hour`) so
+  a single bad sample cannot mute a fresh sender permanently; clearing
+  needs `force_clear_min_goods` good finishes; adj_ip24 credit is
+  hard-capped.
 - Penalties (weighted event costs) mirror the calibrated legacy values:
   zh content +7, URLs +20 low-WoT (÷3 high), pic/vid extension +50,
   p-tags ×2/20/10 by kind, tagged-tru asymmetry.

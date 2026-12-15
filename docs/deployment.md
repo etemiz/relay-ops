@@ -10,6 +10,7 @@ cd <repo-dir>
 go test ./...                          # unit tests
 python3 tests/e2e/run_e2e.py           # full comp1<->comp2 loop (mock LLM)
 go build -o dist/warden ./warden/
+go build -o dist/relaymux ./mux/       # only if using the two-shard mux
 ```
 
 ## 2. Prepare the relay dir
@@ -24,8 +25,7 @@ mkdir -p <relay-dir>/warden-db <relay-dir>/txt
 ```
 
 NOTES:
-- warden does NOT spawn discernd (wp-shim is cancelled); they are
-  independent processes.
+- warden does NOT spawn discernd; they are independent processes.
 - strfry hot-reloads the plugin when the plugin FILE changes — do not
   touch the warden binary after cutover without the kill/wait/copy
   dance, and edit strfry.conf with ONE atomic write.
@@ -50,13 +50,14 @@ journalctl --user -u mom-discernd -f    # expect: heartbeat, text scores
 ```
 sudo systemctl edit mom-discernd
   [Service]
-  Environment=NSEC=nsec1...         # via EnvironmentFile=, chmod 600
+  EnvironmentFile=<relay-dir>/discernd.env   # chmod 600; BUNKER_TOKEN=... only
 sudo systemctl start mom-discernd
 journalctl -u mom-discernd -f
 ```
 
-Without NSEC it runs with a warning and simply does not post NSFW
-findings.
+discernd holds no NSEC (key material lives only on the separate bunker
+machine, section 3b). If `bunker_url`/`BUNKER_TOKEN` are not configured,
+it runs normally and skips NSFW reporting with a warning.
 
 ## 3b. Bunker (kind-1984 posting) — separate machine, never the relay box
 
@@ -81,6 +82,20 @@ the token goes in the discernd service's env file (chmod 600,
 startup — if the bunker is down, posting stays off with a warning
 (everything else works). Token and NSEC values never appear in
 configs, logs, or chat.
+
+## 3c. Optional components (relay host)
+
+- **mux** (two-shard front): build `dist/relaymux` (section 1), run
+  `relaymux --listen <addr> --recent <ws-url> --hist <ws-url> --boundary
+  ./mux-boundary --deletion-queue ./mux-deletions.jsonl`, and run a
+  separate `relaymux --janitor` loop; migration tool is
+  `ops/split/migrate.py`. See `mux/README.md` and `ops/README.md`.
+- **bansuite** (ufw backstop): copy `configs/bansuite.example.conf` to
+  `bansuite.conf` server-side, symlink the scripts into the ops dir, and
+  run `flood-ban-loop.sh` under systemd. See `bansuite/README.md`.
+- **iprep** (long-term IP ledger): copy the config shape from
+  `iprep/README.md`, run `iprepd.py -c <path>` as a service after
+  discernd. See `docs/iprep.md`.
 
 ## 4. Cutover (ONE conf write)
 
@@ -109,7 +124,7 @@ swap), or stop the new units and start the old service (cold-swap).
 ## 5. Watch (first hours)
 
 ```
-watch -c -n 30 ./nos-status.sh            # needs warden checks added
+watch -c -n 30 ./nos-status.sh            # server-side status collector
 sudo ufw status | grep -c oc-             # flood-ban picking up
                                          # warden-flood.log lines
 journalctl -u mom -f | grep warden         # alerts are rate-limited
@@ -130,5 +145,4 @@ the feed, unlike the legacy limbo.
 ## 7. lol port (explicit operator decision)
 
 Same steps with warden.lol.example.toml (higher limits, stricter
-rep_fight). After lol is stable: retire the old mostar wot builder
-(`sudo systemctl disable --now wot.service`).
+rep_fight). After lol is stable: retire the old wot builder.

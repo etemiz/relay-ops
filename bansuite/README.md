@@ -1,12 +1,14 @@
 # bansuite — flood ban/unban automation
 
 Producer/consumer suite that bans flood IPs via ufw and keeps banned IPs
-connection-free. Battle-tested predecessor: the private v1 `flood-ban.sh`
-(2026-09-29..10-08), rewritten for one governing idea:
+connection-free. It was rewritten from an earlier single-script version for
+one governing idea:
 
 **ufw is the single source of truth for "who is banned".** No record files,
 no parallel bookkeeping, no drift to audit. Every v4 `DENY IN` rule with a
 source IP is a banned IP; its ufw comment is its metadata (tag + date).
+
+## How it operates
 
 ```
 PRODUCERS (evidence -> queue)              CONSUMER (flood-ban.sh, every 5 min)
@@ -29,6 +31,13 @@ Queue durability is deliberately ignored: producers re-derive their evidence
 every run (fresh ss snapshot, cumulative log greps, 24h valve window), so a
 lost/undrained queue costs nothing.
 
+Typical deployment has one loop on the relay host, watching both production
+relays through the config file (one warden flood log and one strfry log per
+relay). Warden writes `flood_from_ip <ip> <count> <unixts>`,
+`daily_quota_ip <ip> <spent> <unixts>`, and `weekly_quota_ip ...` evidence
+lines; bansuite consumes those plus nginx/strfry rate-limit lines and live
+connection counts.
+
 ## Why kill + slip sweeps exist
 
 `ufw deny` does not kill established connections (conntrack ESTABLISHED
@@ -40,7 +49,8 @@ Requires `CONFIG_INET_DIAG_DESTROY` (ss -K) and conntrack(8).
 
 `admin-ip.txt` + `no-auto-ban.txt` (incl. /24 entries) + `INFRA_IPS` are
 never banned, never killed, never auto-unbanned — checked at produce-time
-AND consume-time. Files allow trailing `# reason` comments.
+AND consume-time. Files allow trailing `# reason` comments. Keep relay,
+monitor, and tailnet/admin addresses in these protected lists.
 
 ## ufw comment = the timestamp
 
@@ -70,6 +80,19 @@ but still kill targets, like every deny rule in ufw.
   hourly. Persistent flooders get re-banned automatically on fresh evidence.
 - **Unban:** operator runs `unban.sh N` — oldest first, no loop-stop needed
   (no record files to rewrite; the loop re-parses ufw every cycle).
+
+## Files and requirements
+
+```
+flood-ban.sh        producer + consumer run (cron/systemd timer or loop)
+flood-ban-loop.sh   long-running loop around flood-ban.sh
+unban.sh            manual oldest-first unban tool
+ufwlib.sh           shared config, ufw parser, protection, kill helpers
+configs/bansuite.example.conf   every key with comments
+```
+
+Needs bash, ufw, iproute2 (`ss`), conntrack, awk. Run as root (or with
+`--dry-run` / `BANSUITE_UFW_FIXTURE=file` for parser-only runs).
 
 ## Config
 

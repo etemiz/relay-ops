@@ -1,22 +1,30 @@
 # sim (component 4) — the calibration gate
 
 Replays historical event dumps through policies, compares verdicts,
-LLM-audits the differences, and produces the confusion matrix that
-decides go/no-go for every change.
+LLM-audits the differences, and produces the confusion matrix that decides
+go/no-go for every change. No tuning constant ships without a sim verdict.
+
+## Why it exists
+
+Punishment rules have two kinds of mistakes: blocking legitimate users (FP)
+and letting spam through (FN). Both are hard to see in production without
+labels. sim turns old traffic into a repeatable test: replay the same events
+through the old/new policy or old/new constants, inspect every changed
+verdict, and have the LLM label the changes as spam/ham/unclear.
 
 ## Two phases
 
-**Phase 1 — paradigm shift** (legacy python wp -> warden+discernd):
-the old policy's verdicts are a *comparison baseline*, NOT ground truth
-(it was useful but flawed — e.g. 11,460 `too_low_tru_for_tagging` rejects
-while discern was down). Every verdict change gets LLM-audited;
-"old was wrong" cases must count FOR the new policy.
+**Phase 1 — paradigm shift** (legacy python write policy -> warden+discernd):
+the legacy policy's verdicts are a *comparison baseline*, NOT ground truth
+(it was useful but flawed — e.g. it rejected p-tagged low-WoT notes while
+discernment was down). Every verdict change gets LLM-audited; "old was
+wrong" cases must count FOR the new policy.
 
 **Phase 2 — within the new stack**: any change to warden constants or
 discernd config/prompt gets replayed over a stored corpus + cached feed
-dump; FP/FN deltas vs the audited labels decide go/no-go. This includes
-the **comp2-down scenario**: replay with a stale heartbeat to tune
-barzakh strictness and default limits for comp2 outages.
+dump; FP/FN deltas vs audited labels decide go/no-go. This includes the
+**comp2-down scenario**: replay with a stale heartbeat to tune barzakh
+strictness and default limits for discernd outages.
 
 ## Pipeline
 
@@ -58,7 +66,7 @@ python3 audit.py --events day.jsonl --diff out/diff.jsonl \
 
 The go/no-go call lives with the operator: read `out/report.md`
 (transitions) + `out/audit.jsonl` (labels) and judge FP/FN against the
-calibration notes in docs/calibration.md.
+calibration notes in `docs/calibration.md`.
 
 ## Notes
 
@@ -69,3 +77,13 @@ calibration notes in docs/calibration.md.
   from feed dumps) or accept that IP-path decisions replay differently.
 - audit.py skips events on LLM failure; rerun to retry (idempotent by
   construction, LLM calls are the cost).
+
+## Other tests
+
+- `tests/e2e/run_e2e.py` — full warden + discernd + mock LLM + mock bunker
+  loop; checks feed rows, credits, force-shadow recovery, IP/24 cap, and
+  kind-1984 posting without needing a real relay or LLM.
+- `tests/e2e/test_discernd_fixes.py` — SSRF/image-pipeline unit checks.
+- `tests/e2e/test_force_shadow.py` — force-shadow recovery regression checks.
+- Go unit tests cover warden policy/config/counters/feed, mux filters/queue/
+  sessions/security, and internal LMDB/MinHash helpers: `go test ./...`.

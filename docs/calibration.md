@@ -108,10 +108,18 @@ Fix (mom first, then lol):
 - `force_rescore_max_count = 10` — feed rows with reason
   `adj-force-shadow` are re-offered to the text scorer (urgent on the
   next sweep) while `hard` is below the cap, so a false positive clears
-  after later good content.
+  after later good content; strike reason rows are re-scored too, and
+  `force_rescore_per_hour = 60` caps this work. Recovery needs
+  `force_clear_min_goods = 2` good finishes above the EMA threshold.
 - One-time migration `force_min_finishes_v1` clears flags on keys with
   fewer than two confirmed finishes. It is guarded by a `meta` marker
   and runs at discernd startup; back up `discern.mdb` first.
+- One-time repair `migrate_force_shadow_v2` (marker
+  `force_min_finishes_v2`, 2026-12-15): v1 counted soft finishes as
+  evidence on rows without a `hard` counter, so flags survived on
+  mostly-soft histories. v2 clears bit0 on every flagged key whose text
+  state has no `hard` counter; the fixed `finish()` logic rebuilds `hard`
+  from confirmed signals only.
 
 Verified on mom with a fresh key: notes 1–3 accepted, the first score-0
 sample no longer forced, recovery cleared the flag after a good `gm`
