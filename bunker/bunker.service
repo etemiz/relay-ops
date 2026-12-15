@@ -1,0 +1,40 @@
+# bunker.service — relay-ops sign+post bunker (kind-1984 reports).
+# Template for the BUNKER machine (LLM box on the tailnet). Adapt
+# User=/paths to that machine; the NSEC/token NEVER touch the relay box.
+#
+# Install (on the bunker machine):
+#   useradd -m bunker  (or reuse an existing user)
+#   sudo -u bunker uv venv ~/.venv && sudo -u bunker uv pip install --python ~/.venv/bin/python 'nostr-sdk>=0.39'
+#   sudo install -m 600 -o bunker -g bunker /dev/null /etc/bunker.env
+#     -> edit /etc/bunker.env:
+#          NSEC=nsec1...
+#          NSFW_RELAY=wss://nostr.mom
+#          BUNKER_TOKEN=<openssl rand -hex 32, same value as relay side>
+#          BUNKER_BIND=<tailnet ip>
+#          BUNKER_PORT=8019
+#   sudo cp bunker.py /home/bunker/ && chown bunker /home/bunker/bunker.py
+#   sudo cp bunker.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now bunker
+# Verify: curl http://<tailnet-ip>:8019/health   (no auth -> {"ok": true})
+#
+# Relay side: ~/.config/systemd/user/mom-discernd.env (chmod 600, agent
+# never reads):
+#   BUNKER_URL=http://<tailnet-ip>:8019
+#   BUNKER_TOKEN=<same token>
+
+[Unit]
+Description=relay-ops bunker (kind-1984 sign+post; holds the relay identity NSEC)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bunker
+Group=bunker
+EnvironmentFile=/etc/bunker.env
+ExecStart=/home/bunker/.venv/bin/python /home/bunker/bunker.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

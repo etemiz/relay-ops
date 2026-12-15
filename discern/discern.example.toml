@@ -1,0 +1,75 @@
+# discernd config (component 2). All keys optional; defaults in the
+# script's DEF table. Endpoint URLs here are PLACEHOLDERS — real ones
+# live in the server-side config (never in the repo).
+
+[discernd]
+# warden-owned feed (read-only for discernd)
+feed_path = "warden-db/feed.mdb"
+# comp3 wot-db (read-only)
+wot_path = "wot-db"
+# discernd-owned env (adj tables, reps, rep_fight, state, heartbeat)
+db_path = "warden-db/discern.mdb"
+log_dir = "logs"
+
+# LLM (OpenAI-compatible; llama-swap works). FLAKY ENDPOINTS ARE NORMAL:
+# circuit breaker opens after breaker_fails consecutive failures and
+# probes every breaker_probe_s; scores stay frozen while it's open.
+llm_base_url = "http://llm-internal.example:8085/v1"
+llm_model = "Qwen3-VL-8B"
+llm_timeout_s = 30.0
+llm_max_concurrency = 4
+breaker_fails = 5
+breaker_probe_s = 60.0
+
+# text pipeline: kinds scored, per-pubkey batching, EMA
+text_kinds = [1, 42, 1311]
+bulk_schedule = [1, 1, 1, 3, 5, 10, 20]
+ema_alpha = 0.6
+flush_after_s = 30.0
+max_buffer = 50
+# pubkeys at/above this wot score are trusted: no LLM scoring
+wot_threshold = 0.05
+hard_bad_tags = ["nsfw", "nude", "porn", "nsfwsky", "adult", "explicit", "mature", "onlyfans"]
+link_limit = 3
+flood_jaccard = 0.85
+flood_shingle_k = 3
+
+# adjustment mapping: EMA -> limit multiplier (warden multiplies the
+# per-key limit by this)
+adj_min_mult = 0.25
+adj_good_score = 5.0
+adj_bad_score = 2.0
+# EMA at/below this sets the force-shadow flag (warden insta-shadows);
+# a later finish above it CLEARS the flag (self-healing)
+force_shadow_ema = 0.5
+credit_cap = 100000
+# adj_ip24 credit cap: shared exits (CGNAT/VPN/residential blocks) must
+# not inherit a stranger's sin (warden ip ladder is 1500/2h on mom)
+ip24_credit_cap = 300
+credit_decay_hourly = 0.99
+repfight_decay_hourly = 0.99
+
+# image pipeline
+image_enabled = true
+image_kinds = [1]
+max_images_per_event = 3
+dl_timeout_s = 30.0
+max_download_bytes = 10485760
+max_process_bytes = 7340032
+image_concurrency = 4
+nsfw_multiplier = 40.0
+nsfw_post_1984 = true
+# kind-1984 reports are signed+published by the remote bunker service
+# (bunker/bunker.py on a non-public machine); NSFW_RELAY is configured
+# THERE. discernd holds no key material.
+nsfw_relay = "wss://nostr.mom"
+# bunker API endpoint; BUNKER_TOKEN comes from the environment
+# (600-perm EnvironmentFile, never a config file)
+bunker_url = ""
+
+heartbeat_s = 30.0
+decay_s = 3600.0
+# decision log retention (score_log sub-db: every text finish + image
+# finding, joined with warden's feed traces for calibration audits)
+score_log_days = 30
+poll_s = 0.5

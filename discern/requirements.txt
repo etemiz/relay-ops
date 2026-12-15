@@ -1,0 +1,9 @@
+lmdb>=1.4.0
+
+# optional: WebP -> JPEG conversion for the vision LLM
+# Pillow>=10.0
+
+# NOTE: discernd does NOT sign locally anymore — kind-1984 reports go
+# through the remote sign+post bunker (bunker/bunker.py), which runs
+# on its own machine and needs nostr-sdk there:
+#   uv pip install 'nostr-sdk>=0.39'   (bunker machine only)

@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# pre-push hook: run the secret scan before anything leaves the machine.
+# Install:  git config --local core.hooksPath .githooks
+set -u
+here="$(cd "$(dirname "$0")" && pwd)"
+exec "$here"/../ops/scan-secrets.sh

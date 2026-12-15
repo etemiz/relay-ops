@@ -1,0 +1,21 @@
+# runtime state, never commit
+*.mdb
+db/
+logs/
+*.log
+logs/
+__pycache__/
+*.pyc
+.venv/
+venv/
+AGENTS.md
+
+# local (server-side) configs with real endpoints/paths
+warden.toml
+discern.toml
+bansuite.conf
+*.local.toml
+
+# build artifacts
+warden/warden
+dist/

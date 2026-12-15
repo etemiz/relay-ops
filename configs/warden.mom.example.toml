@@ -1,0 +1,114 @@
+# warden config — nostr.mom (experimental relay; first deployment target).
+# Every key is optional (defaults are the mom values below); unknown keys
+# are hard errors. Paths are relative to the strfry working directory.
+
+[relay]
+name = "nostr.mom"
+
+[db]
+# warden-owned envs (counters.mdb, feed.mdb created inside)
+dir = "warden-db"
+# comp3 web-of-trust output (read-only; binary 32-byte keys, float32 LE)
+wot_path = "../wot/wot-db"
+# comp2 discernd's env (read-only from warden's side)
+discern_path = "warden-db/discern.mdb"
+
+[limits]
+# per-IP events per 5 min, RAM-only flood valve (all senders, incl. high WoT)
+# 2026-11-15: 5000 -> 1000 (distributed write-flood mitigation)
+valve_5min = 700
+# per-IP weighted events per 2h window (hourly rollover)
+# 2026-11-15: 1500 -> 1000 -> 2000
+ip_hour = 1500
+# per-IP weighted events per ~24-48h; over = daily-quota reject + ufw ban signal
+# (flood-ban.sh reads "daily_quota_ip" lines from the flood log)
+ip_day = 7000
+# per-IP weighted events per rolling 7d; over = weekly-quota reject + ufw ban signal
+ip_week = 15000
+# per-npub weighted events per 14d window (weekly rollover)
+pubk_week = 40000
+# ladder: over reject_band -> client-visible reject; over shadow_mult -> reject
+reject_band = 1.0
+shadow_mult = 2.0
+# fraction of ip_day/ip_week where accepted events carry a warning message
+quota_warn_band = 0.8
+# flood_from_ip lines for flood-ban.sh
+flood_log = "txt/warden-flood.log"
+flood_log_every = 500
+
+[kinds]
+# kinds without the unknown-kind /2 limit penalty
+well_known = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 1984, 9734, 9735, 10002, 10011, 10012]
+zap_kinds = [9734, 9735]
+zap_mult = 5.0
+relaycheck_kinds = [10011, 10012]
+relaycheck_mult = 3.0
+unknown_div = 2.0
+
+[wot]
+# npub-based handling above this, IP-based below
+high = 0.01
+# x3 pubk limit above this
+more_events = 0.05
+# url penalty relaxes above this
+cheap_url = 0.03
+# p-tag costs relax above this
+free_tags = 0.03
+
+[penalties]
+zh_add = 7
+url_low = 20
+url_high_div = 3
+picvid = 50
+ptag_kind7 = 2
+ptag_kind4 = 20
+ptag_other = 10
+ptag_asym = 10
+
+[ladder]
+# consecutive rejects before a 1h insta-shadow strike
+strike_rejects = 3
+strike_hours = 1.0
+strike_log = "txt/warden-strikes.log"
+dedup_max = 200000
+
+[algo3]
+base_limit = 400
+max_spam_storage = 700
+lsh_limit = 100000
+# per-query LSH work cap (distinct candidates examined); 0 = exact.
+# Boot corpus + wave clusters make uncapped queries O(50 x cluster).
+lsh_query_cap = 1000
+spam_forget_s = 120
+min_jaccard = 0.3
+spamz_file = "txt/spamz.txt"
+spam_last = 100000
+image_limit_div = 3
+image_shadow = 3.0
+image_reject = 0.5
+img_seen_cap = 100000
+
+[algo5]
+rep_fight_to_ban = -0.10
+
+[barzakh]
+# low-WoT p-tagged events: gated on comp2's score for the npub.
+# heartbeat older than this = comp2 considered down (fail-closed reject)
+heartbeat_stale_s = 600
+# phase-2 measured the band 45-50% ham for ANY threshold in [1,3] under
+# qwen3vl-8b (it scores news/aggregator ham near 0) -> keep the tight
+# legacy value; prompt tuning is the phase-3 lead. force-shadow/mult/
+# ladder cover the rest.
+score_reject = 2.0
+kinds = [42, 1311]
+kind1_needs_ptags = true
+
+[feed]
+# comp2 tails this; all verdicts, flood-downsampled
+enabled = true
+# embed the per-event decision trace (wot, adj tuples, penalty
+# breakdown, ladder spent/lim, LSH counts, barzakh gate values) in
+# feed rows — the calibration dataset for post-hoc LLM audits
+trace = true
+prune_h = 48
+reject_rows_per_key = 20

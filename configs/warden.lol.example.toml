@@ -1,0 +1,85 @@
+# warden config — nos.lol (stable relay; port AFTER mom soak + sim PASS).
+# Differences vs mom: higher limits, stricter rep_fight, smaller url
+# penalties, bigger LSH. Kept as a placeholder for the future port;
+# nothing in the stable relay is modified until then.
+
+[relay]
+name = "nos.lol"
+
+[db]
+dir = "warden-db"
+wot_path = "../wot/wot-db"
+discern_path = "warden-db/discern.mdb"
+
+[limits]
+# 2026-11-15: distributed write-flood mitigation (see docs / 2026-11-15 note)
+valve_5min = 700
+ip_hour = 1500
+ip_day = 7000
+# per-IP weighted events per rolling 7d; over = weekly-quota reject + ufw ban signal
+ip_week = 15000
+pubk_week = 60000
+reject_band = 1.0
+shadow_mult = 2.0
+quota_warn_band = 0.8
+flood_log = "txt/warden-flood.log"
+flood_log_every = 500
+
+[kinds]
+well_known = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 1984, 9734, 9735, 10002, 10011, 10012]
+zap_kinds = [9734, 9735]
+zap_mult = 5.0
+relaycheck_kinds = [10011, 10012]
+relaycheck_mult = 3.0
+unknown_div = 2.0
+
+[wot]
+high = 0.01
+more_events = 0.05
+cheap_url = 0.04
+free_tags = 0.03
+
+[penalties]
+zh_add = 7
+url_low = 15
+url_high_div = 3
+picvid = 33
+ptag_kind7 = 2
+ptag_kind4 = 20
+ptag_other = 10
+ptag_asym = 10
+
+[ladder]
+strike_rejects = 3
+strike_hours = 1.0
+strike_log = "txt/warden-strikes.log"
+dedup_max = 200000
+
+[algo3]
+base_limit = 400
+max_spam_storage = 700
+lsh_limit = 160000
+lsh_query_cap = 1000
+spam_forget_s = 120
+min_jaccard = 0.3
+spamz_file = "txt/spamz.txt"
+spam_last = 100000
+image_limit_div = 3
+image_shadow = 3.0
+image_reject = 0.5
+img_seen_cap = 100000
+
+[algo5]
+rep_fight_to_ban = -0.30
+
+[barzakh]
+heartbeat_stale_s = 600
+score_reject = 2.0
+kinds = [42, 1311]
+kind1_needs_ptags = true
+
+[feed]
+enabled = true
+trace = true
+prune_h = 48
+reject_rows_per_key = 20
