@@ -345,7 +345,10 @@ func compactDeletionEntries(entries []deletionEntry) []deletionEntry {
 	return out
 }
 
-const maxJanitorIDsPerDelete = 5000
+// Linux MAX_ARG_STRLEN is 128 KiB per argv string. 1000 uppercase-hex
+// ids + JSON quoting/punctuation is ~68 KiB, leaving headroom for the
+// author field and wrapper args (5000 overflowed -> E2BIG).
+const maxJanitorIDsPerDelete = 1000
 
 func deleteFilters(author string, ids []string, addrs map[string]addrTarget) []json.RawMessage {
 	var out []json.RawMessage
