@@ -14,7 +14,7 @@ wot_path = "../wot/wot-db"
 discern_path = "warden-db/discern.mdb"
 
 [limits]
-# per-IP events per 5 min, RAM-only flood valve (all senders, incl. high WoT)
+# events per 5 min, RAM-only flood valve: per-npub for high WoT, per-IP for low WoT
 # 2026-11-15: 5000 -> 1000 (distributed write-flood mitigation)
 valve_5min = 700
 # per-IP weighted events per 2h window (hourly rollover)

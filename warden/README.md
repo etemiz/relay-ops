@@ -19,8 +19,10 @@ Flags:
 
 Order of checks for each incoming event:
 
-1. **RAM flood valve** — per-IP 5-minute event cap, all senders. Fails
-   closed even if all disk dependencies are broken.
+1. **RAM flood valve** — 5-minute event cap: per-npub for high-WoT
+   (`tru > wot.high`), per-IP for low-WoT. High-WoT trips log
+   `flood_from_pubk` and stay out of bansuite; low-WoT trips log
+   `flood_from_ip`. Fails closed even if all disk dependencies are broken.
 2. **Dedup replay** — replay of recently seen event IDs.
 3. **Strike ban** — repeated rejects trigger temporary insta-shadow.
 4. **comp2 force-shadow** — flag from `discernd`.

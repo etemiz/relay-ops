@@ -8,7 +8,7 @@ years of production tuning. Changing them goes through sim (component
 
 | legacy (python wp)            | warden config                    |
 |---|---|
-| g_lim_in_5min                  | limits.valve_5min (RAM only)     |
+| g_lim_in_5min                  | limits.valve_5min (RAM only; high-WoT npub / low-WoT IP) |
 | g_lim_in_hour                  | limits.ip_hour                  |
 | lim_in_days                    | limits.pubk_week                |
 | reset_every_days                | code: weekly/hourly rollovers   |

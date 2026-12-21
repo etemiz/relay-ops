@@ -17,8 +17,8 @@ component map.
                    | stdin/stdout plugin protocol (one line in, one out)
                    v
    +-----------  warden (Go)  <1ms/event ---------------------------+
-   | RAM: 5-min per-IP valve, strike cache, dedup, MinHash/LSH       |
-   |     (LSH rebuilt at boot from the spam corpus)                 |
+   | RAM: 5-min valve (high-WoT npub / low-WoT IP), strike cache,   |
+   |     dedup, MinHash/LSH (LSH rebuilt at boot from spam corpus)  |
    | LMDB (owner): counters.mdb, feed.mdb                           |
    | LMDB (reader): wot-db (comp3), discern.mdb (comp2)              |
    +----------------------+-----------------------------------------+
@@ -112,7 +112,8 @@ component map.
 - `accept` -> stored; `reject` -> client-visible refusal with msg;
   `shadowReject` (internal action; feed records it as `shadow`) -> event
   dropped, client receives a visible `reject` with a message.
-- Order: valve (RAM) -> dedup replay -> strike ban -> comp2 force-shadow ->
+- Order: valve (RAM; high WoT keyed by npub, low WoT keyed by IP) ->
+  dedup replay -> strike ban -> comp2 force-shadow ->
   [WoT branch: high = per-npub limits, low = per-IP limits] -> ladder ->
   algo3 (similar-text MinHash/LSH with a
   per-query candidate cap + same-image dedup) -> barzakh (low-WoT

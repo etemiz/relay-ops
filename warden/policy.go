@@ -3,8 +3,8 @@ package main
 // The decision pipeline. Ports the calibrated algorithms of the legacy
 // python write policy into the new architecture:
 //
-//   valve (RAM, all senders) -> dedup replay -> strike ban ->
-//   comp2 force-shadow -> [WoT branch]
+//   valve (RAM; high WoT: per-npub, low WoT: per-IP) -> dedup replay ->
+//   strike ban -> comp2 force-shadow -> [WoT branch]
 //     high WoT: per-npub counters + penalties + ladder + algo3(similar)
 //               + algo5(rep_fight)
 //     low  WoT: per-IP counters + penalties + ladder + algo3 + barzakh
@@ -57,12 +57,12 @@ var (
 // shadowReject (feed keeps "shadow" for calibration), but encodeResponse
 // turns it into a visible reject so clients learn why nothing was stored.
 const (
-	msgRateLimited      = "rate-limited: slow down matey"
-	msgDailyLimit       = "daily event limit exceeded"
-	msgWeeklyLimit      = "weekly event limit exceeded"
-	msgDailyWarn        = "warning: approaching daily event limit"
-	msgWeeklyWarn       = "warning: approaching weekly event limit"
-	msgNotAcceptable    = "blocked: not acceptable at this point"
+	msgRateLimited   = "rate-limited: slow down matey"
+	msgDailyLimit    = "daily event limit exceeded"
+	msgWeeklyLimit   = "weekly event limit exceeded"
+	msgDailyWarn     = "warning: approaching daily event limit"
+	msgWeeklyWarn    = "warning: approaching weekly event limit"
+	msgNotAcceptable = "blocked: not acceptable at this point"
 )
 
 // decision inputs gathered per event (mirrors the legacy prep block)
@@ -201,14 +201,26 @@ func (w *warden) DecideAt(msg *pluginMsg, rawEvent json.RawMessage, resp func(ra
 	ev.ID, ev.Pubkey = idNorm, pkNorm
 	src := msg.SourceInfo
 
+	// WoT is fetched before the valve so high-WoT senders are keyed by
+	// npub and low-WoT senders by source IP. Reuse the same score later
+	// in the decision pipeline; unavailable/zero WoT still falls back to
+	// the per-IP valve.
+	tru := w.wot.Get(ev.Pubkey, now)
+	highWoT := tru > float32(w.cfg.WoT.High)
+
 	// fast path: valve (RAM, always-on). Valve shadows never reach the
-	// feed; the flood log carries the IP for flood-ban.sh. Loopback is
-	// exempt: only local processes (the nos-status self-test) use it.
+	// feed; low-WoT trips log the IP for flood-ban.sh, high-WoT trips
+	// log the npub and stay out of bansuite. Loopback is exempt: only
+	// local processes (the nos-status self-test) use it.
 	// Never record a pubkey strike here: this runs before dedup and
 	// signature-derived events can be replayed by anyone, so a strike
 	// would let an attacker mute a victim's pubkey.
 	if !isLoopbackSrc(src) {
-		if over, _ := w.valve.CheckAt(src, now); over {
+		valveKey := valveKeyIP + src
+		if highWoT {
+			valveKey = valveKeyPubk + ev.Pubkey
+		}
+		if over, _ := w.valve.CheckAt(valveKey, now); over {
 			resp(encodeResponse(rawID, "shadowReject", msgRateLimited))
 			return
 		}
@@ -240,7 +252,7 @@ func (w *warden) DecideAt(msg *pluginMsg, rawEvent json.RawMessage, resp func(ra
 	ctx.lang = cjkDetect(ctx.content)
 	ctx.urls = findURLs(ctx.content)
 	ctx.countPTags()
-	ctx.tru = w.wot.Get(ev.Pubkey, now)
+	ctx.tru = tru
 	ctx.adj = w.discern.AdjNpub(ev.Pubkey, now)
 	tr.Tru = float64(ctx.tru)
 	if ctx.adj.has {
@@ -256,7 +268,7 @@ func (w *warden) DecideAt(msg *pluginMsg, rawEvent json.RawMessage, resp func(ra
 	}
 
 	var v verdict
-	if ctx.tru > float32(w.cfg.WoT.High) {
+	if highWoT {
 		v = w.pubkPath(ctx)
 	} else {
 		v = w.ipPath(ctx)

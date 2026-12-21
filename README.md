@@ -66,7 +66,7 @@ deploy to mom -> soak/watch -> only then consider lol.
 
 | Component | Language | Role |
 |---|---|---|
-| **warden** | Go | strfry writePolicy plugin. Per-event verdict: flood valve (RAM), per-pubkey/per-IP counters, penalties, escalation ladder, MinHash/LSH similar-text detection, WoT-gated handling, barzakh fail-closed. Owns its counter + feed LMDBs; reads WoT and discernment tables read-only. |
+| **warden** | Go | strfry writePolicy plugin. Per-event verdict: flood valve (RAM; high-WoT npub / low-WoT IP), per-pubkey/per-IP counters, penalties, escalation ladder, MinHash/LSH similar-text detection, WoT-gated handling, barzakh fail-closed. Owns its counter + feed LMDBs; reads WoT and discernment tables read-only. |
 | **discernd** | Python | Async daemon. Tails warden's feed, scores text batches and images with a vision LLM, consumes/spends credits, adjusts per-key limits, keeps 365d npub + IP/24 reputations, processes kind-1984 reports (`rep_fight`), posts NSFW findings through the remote bunker. |
 | **wot** | (separate repo) | Web-of-trust builder: crawls kind-3 contact lists, propagates trust from roots, writes `wot-db` LMDB. |
 | **mux** | Go | Optional two-shard relay front: routes reads/writes between a recent shard and a historical shard, caps filters/counts, carries a deletion queue + janitor, exposes local metrics. |

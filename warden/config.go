@@ -36,7 +36,7 @@ type DBCfg struct {
 }
 
 type LimitsCfg struct {
-	Valve5min     int64   // per-IP events per 5-min window (RAM only)
+	Valve5min     int64   // per-npub (high WoT) / per-IP (low WoT) events per 5-min window (RAM only)
 	IPHOUR        int64   // per-IP weighted events per 2h window (hourly rollover)
 	IPDAY         int64   // per-IP weighted events per ~24-48h window; over = daily-quota ban signal
 	IPWEEK        int64   // per-IP weighted events per rolling 7d window; over = weekly-quota ban signal

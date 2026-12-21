@@ -230,6 +230,110 @@ func TestValveTrips(t *testing.T) {
 
 func idStr(i int) string { return fmt.Sprintf("%064x", i) }
 
+func TestValveHighWotKeyedByPubkey(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Limits.Valve5min = 3
+	cfg.Limits.PubkWeek = 1000
+	pk := pkHex(31)
+	buildWotDB(t, cfg.DB.WoTPath, map[string]float32{pk: 0.5})
+	w, err := boot(cfg, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Same high-WoT pubkey from three different IPs shares one npub bucket.
+	for i, src := range []string{"1.1.1.1", "2.2.2.2", "3.3.3.3"} {
+		ev := mkEvent(idStr(100+i), pk, 1, fmt.Sprintf("high wot valve note number %d with plenty of content", i))
+		if v := runOne(t, w, ev, src); v.action != "accept" {
+			t.Fatalf("event %d from %s should pass valve, got %+v", i, src, v)
+		}
+	}
+	ev := mkEvent(idStr(104), pk, 1, "high wot valve note number 4 over the npub cap")
+	v := runOne(t, w, ev, "4.4.4.4")
+	if v.action != "reject" || v.msg != msgRateLimited {
+		t.Fatalf("4th high-wot event from another IP must hit npub valve, got %+v", v)
+	}
+	logb, err := os.ReadFile(cfg.Limits.FloodLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(logb), "flood_from_pubk "+pk+" 4 ") {
+		t.Fatalf("missing flood_from_pubk line:\n%s", logb)
+	}
+	if strings.Contains(string(logb), "flood_from_ip ") {
+		t.Fatalf("high-wot valve must not log flood_from_ip:\n%s", logb)
+	}
+}
+
+func TestValveLowWotKeyedByIP(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Limits.Valve5min = 3
+	cfg.Limits.IPHOUR = 1000
+	buildWotDB(t, cfg.DB.WoTPath, nil)
+	w, err := boot(cfg, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip := "9.9.9.9"
+	// Same low-WoT IP across three different pubkeys shares one IP bucket.
+	for i := 0; i < 3; i++ {
+		ev := mkEvent(idStr(200+i), pkHex(byte(40+i)), 1, fmt.Sprintf("low wot valve note number %d with plenty of content", i))
+		if v := runOne(t, w, ev, ip); v.action != "accept" {
+			t.Fatalf("event %d from %s should pass valve, got %+v", i, ip, v)
+		}
+	}
+	ev := mkEvent(idStr(204), pkHex(44), 1, "low wot valve note number 4 over the IP cap")
+	if v := runOne(t, w, ev, ip); v.action != "reject" || v.msg != msgRateLimited {
+		t.Fatalf("4th low-wot event on same IP must hit IP valve, got %+v", v)
+	}
+	// A different IP has a fresh bucket.
+	ev = mkEvent(idStr(205), pkHex(45), 1, "low wot valve note from a different IP address")
+	if v := runOne(t, w, ev, "8.8.8.8"); v.action != "accept" {
+		t.Fatalf("low-wot event from different IP should pass valve, got %+v", v)
+	}
+	logb, err := os.ReadFile(cfg.Limits.FloodLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(logb), "flood_from_ip "+ip+" 4 ") {
+		t.Fatalf("missing flood_from_ip line:\n%s", logb)
+	}
+	if strings.Contains(string(logb), "flood_from_pubk ") {
+		t.Fatalf("low-wot valve must not log flood_from_pubk:\n%s", logb)
+	}
+}
+
+func TestValveWotThresholdBoundary(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Limits.Valve5min = 1
+	cfg.Limits.IPHOUR = 1000
+	cfg.Limits.PubkWeek = 1000
+	low := pkHex(50)
+	high := pkHex(51)
+	buildWotDB(t, cfg.DB.WoTPath, map[string]float32{
+		low:  float32(cfg.WoT.High),
+		high: float32(cfg.WoT.High) + 0.001,
+	})
+	w, _ := boot(cfg, time.Now())
+
+	// Score exactly equal to wot.high is low-WoT: keyed by IP, so the
+	// same pubkey from a different IP gets a fresh bucket.
+	if v := runOne(t, w, mkEvent(idStr(300), low, 1, "boundary low wot note one with content"), "5.5.5.1"); v.action != "accept" {
+		t.Fatalf("low-wot first event should pass, got %+v", v)
+	}
+	if v := runOne(t, w, mkEvent(idStr(301), low, 1, "boundary low wot note two with content"), "5.5.5.2"); v.action != "accept" {
+		t.Fatalf("tru==high must use IP key, got %+v", v)
+	}
+
+	// Score strictly above wot.high is high-WoT: keyed by pubkey, so the
+	// same pubkey from a different IP shares the bucket and trips the valve.
+	if v := runOne(t, w, mkEvent(idStr(302), high, 1, "boundary high wot note one with content"), "5.5.5.3"); v.action != "accept" {
+		t.Fatalf("high-wot first event should pass, got %+v", v)
+	}
+	if v := runOne(t, w, mkEvent(idStr(303), high, 1, "boundary high wot note two with content"), "5.5.5.4"); v.action != "reject" || v.msg != msgRateLimited {
+		t.Fatalf("tru>high must use npub key, got %+v", v)
+	}
+}
+
 func TestDedupReplays(t *testing.T) {
 	cfg := testConfig(t)
 	buildWotDB(t, cfg.DB.WoTPath, map[string]float32{pkHex(1): 0.5})

@@ -13,6 +13,7 @@ discern_path = "warden-db/discern.mdb"
 
 [limits]
 # 2026-11-15: distributed write-flood mitigation (see docs / 2026-11-15 note)
+# events per 5 min: per-npub for high WoT, per-IP for low WoT
 valve_5min = 700
 ip_hour = 1500
 ip_day = 7000
