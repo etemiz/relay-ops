@@ -109,7 +109,7 @@ is_dated_ban() {
 # and fall through to banning EVERY candidate. Refuse to run instead.
 bs_config_validate() {
   local name v
-  for name in CONN_THRESHOLD REQ_MIN_HITS WARDEN_MIN_HITS DAILY_MIN_HITS BAN_TTL_DAYS EXPIRY_INTERVAL; do
+  for name in CONN_THRESHOLD REQ_MIN_HITS WARDEN_MIN_HITS DAILY_MIN_HITS BAN_TTL_DAYS EXPIRY_INTERVAL EXPIRY_MAX_PER_RUN; do
     v="${!name:-}"
     if ! [[ "$v" =~ ^[1-9][0-9]*$ ]]; then
       log "FATAL: $name must be a positive integer (got '$v') - refusing to run"
@@ -162,6 +162,7 @@ bs_config_init() {
   MAX_BANS_PER_RUN="${MAX_BANS_PER_RUN:-50}"
   BAN_TTL_DAYS="${BAN_TTL_DAYS:-30}"
   EXPIRY_INTERVAL="${EXPIRY_INTERVAL:-3600}"
+  EXPIRY_MAX_PER_RUN="${EXPIRY_MAX_PER_RUN:-50}"
   TAG="${TAG:-oc-ban}"
   REQ_LIVE_LOGS="${REQ_LIVE_LOGS:-}"
   REQ_ARCHIVE_GLOBS="${REQ_ARCHIVE_GLOBS:-}"

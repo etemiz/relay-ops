@@ -12,18 +12,19 @@
 #     req:   rate-limit hits >= REQ_MIN_HITS       BANNED set (all v4 DENY IN)
 #     warden: valve trips >= WMIN_HITS          2. hourly: expiry sweep (delete
 #            (last 24h only)                       oc-* rules older than TTL;
-#     daily:  daily_quota_ip lines >=               their comment IS the timestamp)
-#            DAILY_MIN_HITS (last 24h only)     3. hourly: slip sweep - one
-#     weekly: weekly_quota_ip lines >=              conntrack -L dump; any
-#            WEEKLY_MIN_SIGNALS (last 7d,           banned IP still holding
-#            WEEKLY_ENABLED=1)                      entries of any state/port
-#              |                                    gets conntrack -D + ss -K
-#              v                                 4. drain queue, capped at
-#     logs/banq.txt (ip TAB type TAB detail)        MAX_BANS_PER_RUN (rest
-#              |                                    deferred to next run):
-#              v                                    skip protected / already
-#     drain queue -> ufw insert 1                    banned -> ban the rest
-#     deny ... comment "oc-ban <date> <type>"     5. kill: live :443 conns of
+#     daily:  daily_quota_ip lines >=               their comment IS the timestamp;
+#            DAILY_MIN_HITS (last 24h only)        capped at EXPIRY_MAX_PER_RUN)
+#     weekly: weekly_quota_ip lines >=          3. hourly: slip sweep - one
+#            WEEKLY_MIN_SIGNALS (last 7d,           conntrack -L dump; any
+#            WEEKLY_ENABLED=1)                      banned IP still holding
+#              |                                    entries of any state/port
+#              v                                    gets conntrack -D + ss -K
+#     logs/banq.txt (ip TAB type TAB detail)    4. drain queue, capped at
+#              |                                    MAX_BANS_PER_RUN (rest
+#              v                                    deferred to next run):
+#     drain queue -> ufw insert 1                    skip protected / already
+#     deny ... comment "oc-ban <date> <type>"        banned -> ban the rest
+#                                               5. kill: live :443 conns of
 #                                                   every ufw-banned IP +
 #                                                   conntrack -D zombie purge
 #
@@ -125,7 +126,7 @@ fi
 # ---- hourly chores: expiry + slip sweep ----
 LAST=$(cat "$EXPIRY_STATE" 2>/dev/null); LAST=${LAST:-0}
 HOURLY=0; [ "$NOW" -ge "$((LAST + EXPIRY_INTERVAL))" ] && HOURLY=1
-EXPIRED=0; SLIPC=0; SLIPI=0
+EXPIRED=0; EXPIRY_TRIED=0; EXPIRY_DEFERRED=0; SLIPC=0; SLIPI=0
 
 if [ "$HOURLY" = "1" ]; then
   if [ "$ROOT" = "0" ]; then
@@ -134,6 +135,10 @@ if [ "$HOURLY" = "1" ]; then
     # expiry: dated oc-* rules older than TTL leave the ban set (and ufw)
     # CUTOFF_DATE computed once (YYYY-MM-DD; string comparison in the loop
     # is equivalent to epoch comparison and avoids ~1 date(1) spawn per IP)
+    # Capped at EXPIRY_MAX_PER_RUN ufw deletes per run: each delete rewrites
+    # the whole ruleset (~1.4s at 12k rules), so a day-change cohort would
+    # otherwise block producers/kills for minutes. Deferred bans keep the
+    # hourly gate open (EXPIRY_STATE is not advanced) and drain next run.
     CUTOFF_DATE=$(date -d "@$((NOW - BAN_TTL_DAYS * 86400))" +%F 2>/dev/null) || CUTOFF_DATE=""
     for ip in "${!BANCMT[@]}"; do
       cmt=${BANCMT[$ip]}
@@ -142,6 +147,11 @@ if [ "$HOURLY" = "1" ]; then
       [ -n "$CUTOFF_DATE" ] || continue
       [[ "$d" < "$CUTOFF_DATE" ]] || continue
       if [ "$MODE" = "APPLY" ]; then
+        if [ "$EXPIRY_TRIED" -ge "$EXPIRY_MAX_PER_RUN" ]; then
+          EXPIRY_DEFERRED=$((EXPIRY_DEFERRED + 1))
+          continue
+        fi
+        EXPIRY_TRIED=$((EXPIRY_TRIED + 1))
         out=$(ufw --force delete deny from "$ip" to any comment "$cmt" 2>&1 </dev/null)
         echo "$out" | grep -q "Rule deleted" || \
           out=$(ufw --force delete deny from "$ip" to any 2>&1 </dev/null)
@@ -156,8 +166,11 @@ if [ "$HOURLY" = "1" ]; then
         EXPIRED=$((EXPIRED + 1))
       fi
     done
-    [ "$EXPIRED" = "0" ] && log "expiry sweep: nothing older than ${BAN_TTL_DAYS}d"
-    [ "$MODE" = "APPLY" ] && echo "$NOW" > "$EXPIRY_STATE"
+    [ "$EXPIRED" = "0" ] && [ "$EXPIRY_DEFERRED" = "0" ] && log "expiry sweep: nothing older than ${BAN_TTL_DAYS}d"
+    if [ "$EXPIRY_DEFERRED" -gt 0 ]; then
+      log "expiry cap EXPIRY_MAX_PER_RUN=$EXPIRY_MAX_PER_RUN reached, deferred $EXPIRY_DEFERRED ban(s) to next run"
+    fi
+    [ "$MODE" = "APPLY" ] && [ "$EXPIRY_DEFERRED" = "0" ] && echo "$NOW" > "$EXPIRY_STATE"
 
     # slip sweep: banned IPs must hold ZERO conntrack entries of any
     # state/port; the :443-only fast path below can miss zombies
@@ -413,5 +426,5 @@ for ip in "${!KILL[@]}"; do
   fi
 done
 
-log "--- run end (banned: $BCOUNT conn + $RCOUNTB req + $WCOUNTB warden + $DCOUNTB daily + $WKCOUNTB weekly, deferred: $DEFER, killed: $KC conns across $KIPS ips, slip-purged: $SLIPC entries across $SLIPI ips, expired: $EXPIRED) ---"
+log "--- run end (banned: $BCOUNT conn + $RCOUNTB req + $WCOUNTB warden + $DCOUNTB daily + $WKCOUNTB weekly, deferred: $DEFER, killed: $KC conns across $KIPS ips, slip-purged: $SLIPC entries across $SLIPI ips, expired: $EXPIRED, expiry-deferred: $EXPIRY_DEFERRED) ---"
 exit 0

@@ -14,10 +14,11 @@ source IP is a banned IP; its ufw comment is its metadata (tag + date).
 PRODUCERS (evidence -> queue)              CONSUMER (flood-ban.sh, every 5 min)
   conn:   ss :443 >= CONN_THRESHOLD              1. parse `ufw status` once -> BANNED
   req:    rate-limit hits >= REQ_MIN_HITS        2. hourly: expiry (delete oc-* rules
-  warden: valve trips >= WMIN_HITS (24h)            older than TTL) + slip sweep
-  daily:  daily_quota_ip >= DAILY_MIN_HITS (24h)   (one conntrack -L dump; banned IPs
-  weekly: weekly_quota_ip >= WEEKLY_MIN_SIGNALS      holding entries of any state/port
-          (7d, WEEKLY_ENABLED=1)                     get conntrack -D + ss -K)
+  warden: valve trips >= WMIN_HITS (24h)            older than TTL, capped at
+  daily:  daily_quota_ip >= DAILY_MIN_HITS (24h)    EXPIRY_MAX_PER_RUN) + slip sweep
+  weekly: weekly_quota_ip >= WEEKLY_MIN_SIGNALS     (one conntrack -L dump; banned IPs
+          (7d, WEEKLY_ENABLED=1)                     holding entries of any state/port
+            |                                          get conntrack -D + ss -K)
             |                                   3. drain queue (cap MAX_BANS_PER_RUN,
             v                                      rest deferred): skip protected /
   logs/banq.txt (ip<TAB>type<TAB>detail)             already-banned -> ufw insert 1
@@ -77,7 +78,10 @@ but still kill targets, like every deny rule in ufw.
 - **Kill:** within the same run (fast path: live :443 conns) and hourly
   (slip path: full conntrack dump, any state/port).
 - **Expire:** `BAN_TTL_DAYS` after the comment date (default 30), swept
-  hourly. Persistent flooders get re-banned automatically on fresh evidence.
+  hourly. Each sweep deletes at most `EXPIRY_MAX_PER_RUN` rules (default
+  50); the rest stay eligible and drain on the next run because the hourly
+  state is only advanced once the backlog is empty. Persistent flooders get
+  re-banned automatically on fresh evidence.
 - **Unban:** operator runs `unban.sh N` — oldest first, no loop-stop needed
   (no record files to rewrite; the loop re-parses ufw every cycle).
 
@@ -127,4 +131,4 @@ symlink resolves to the repo copy, so `git pull` = deploy.
 [comment]`, `KILLED ip (n conns, ct: ...)`, `SLIP-KILL ip (n ct entries...)`,
 `EXPIRED ip (banned date, >Nd)`, `UNBANNED ip [comment]`, `ERROR ...`,
 `run end (banned: X conn + Y req + Z warden, killed: ... slip-purged: ...
-expired: ...)`.
+expired: ..., expiry-deferred: ...)`.
