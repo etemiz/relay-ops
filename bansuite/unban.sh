@@ -124,8 +124,11 @@ for s in "${SEL[@]}"; do
     out=$(ufw --force delete deny from "$ip" to any 2>&1 </dev/null)
   if echo "$out" | grep -q "Rule deleted"; then
     command -v conntrack >/dev/null 2>&1 && conntrack -D -s "$ip" >/dev/null 2>&1
+    ts=$(date '+%F %T')
     log "UNBANNED $ip [$cmt] (unban.sh)"
-    echo "$(date '+%F %T') UNBANNED $ip [$cmt] (unban.sh)" >> "$BAN_LOG"
+    echo "$ts UNBANNED $ip [$cmt] (unban.sh)" >> "$BAN_LOG"
+    bs_history_append UNBANNED "$ip" "[$cmt] (unban.sh)" "$ts" || \
+      log "WARN: ban-history append failed for UNBANNED $ip"
     UB=$((UB + 1))
   else
     log "WARN $ip delete failed: $(echo "$out" | head -1)"

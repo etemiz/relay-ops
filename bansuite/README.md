@@ -32,6 +32,14 @@ Queue durability is deliberately ignored: producers re-derive their evidence
 every run (fresh ss snapshot, cumulative log greps, 24h valve window), so a
 lost/undrained queue costs nothing.
 
+The current banned set still lives only in ufw, but ban **lifecycle events**
+are kept forever in `$BAN_HISTORY` (default `$BASE/logs/ban-history.tsv`):
+each `BANNED`, `EXPIRED`, and `UNBANNED` appends one tab-separated line
+`TS<TAB>ACTION<TAB>IP<TAB>DETAIL`. This ledger is never rotated or truncated,
+so repeat offenders and expiry history survive `$BAN_LOG` rotation. Seed it
+once from an existing ban log with `ban-history-backfill.sh` (it refuses to
+overwrite a non-empty ledger unless `--append` is passed).
+
 Typical deployment has one loop on the relay host, watching both production
 relays through the config file (one warden flood log and one strfry log per
 relay). Warden writes `flood_from_ip <ip> <count> <unixts>`,
@@ -91,6 +99,7 @@ but still kill targets, like every deny rule in ufw.
 flood-ban.sh        producer + consumer run (cron/systemd timer or loop)
 flood-ban-loop.sh   long-running loop around flood-ban.sh
 unban.sh            manual oldest-first unban tool
+ban-history-backfill.sh   one-time seed of $BAN_HISTORY from a ban log
 ufwlib.sh           shared config, ufw parser, protection, kill helpers
 configs/bansuite.example.conf   every key with comments
 ```
@@ -132,3 +141,8 @@ symlink resolves to the repo copy, so `git pull` = deploy.
 `EXPIRED ip (banned date, >Nd)`, `UNBANNED ip [comment]`, `ERROR ...`,
 `run end (banned: X conn + Y req + Z warden, killed: ... slip-purged: ...
 expired: ..., expiry-deferred: ...)`.
+
+`$BAN_HISTORY` lines: `TS<TAB>BANNED<TAB>ip<TAB>(detail) [comment]`,
+`TS<TAB>EXPIRED<TAB>ip<TAB>(banned date, >Nd)`,
+`TS<TAB>UNBANNED<TAB>ip<TAB>[comment] (unban.sh)`. Query repeat bans with
+e.g. `awk -F'\t' '$2=="BANNED"{c[$3]++} END{for(i in c) print c[i], i}' "$BAN_HISTORY" | sort -rn`.

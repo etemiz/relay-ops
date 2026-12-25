@@ -148,6 +148,7 @@ bs_config_init() {
   source "$CONF"
   : "${BASE:?bansuite config: BASE required}"
   BAN_LOG="${BAN_LOG:-$BASE/logs/flood-ban.log}"
+  BAN_HISTORY="${BAN_HISTORY:-$BASE/logs/ban-history.tsv}"
   QUEUE="${QUEUE:-$BASE/logs/banq.txt}"
   ADMIN_IPS_FILE="${ADMIN_IPS_FILE:-}"
   NO_AUTO_BAN_FILE="${NO_AUTO_BAN_FILE:-}"
@@ -199,6 +200,19 @@ is_protected() {
   [ -n "${PROTECT[$ip]:-}" ] && return 0
   [ -n "${PROTECT[${ip%.*}.0/24]:-}" ] && return 0
   return 1
+}
+
+# bs_history_append ACTION IP DETAIL [TS]
+#   Append one ban-lifecycle event to the permanent, never-rotated ledger.
+#   Format: TS<TAB>ACTION<TAB>IP<TAB>DETAIL (ACTION = BANNED|EXPIRED|UNBANNED).
+#   Callers decide APPLY vs DRY-RUN; a write failure is non-fatal and the
+#   caller can warn. The ledger is separate from $BAN_LOG (which rotates).
+bs_history_append() {
+  local action="$1" ip="$2" detail="${3:-}" ts="${4:-}"
+  [ -n "${BAN_HISTORY:-}" ] || return 0
+  [ -n "$ts" ] || ts=$(date '+%F %T')
+  mkdir -p "$(dirname "$BAN_HISTORY")" 2>/dev/null || return 1
+  printf '%s\t%s\t%s\t%s\n' "$ts" "$action" "$ip" "$detail" >> "$BAN_HISTORY"
 }
 
 # default logger for ufwlib's own reporting; callers define their own log()
@@ -277,6 +291,14 @@ EOF
   printf 'Anywhere                   DENY IN     9.9.9.7              # oc-ban 2026-10-17 req\n' > "$FIX3"
   scan_out=$(bs_corrupt_scan "$FIX3"); rm -f "$FIX3"
   [ -z "$scan_out" ] || { echo "FAIL: corrupt scan false-positive on clean comment: '$scan_out'"; rc=1; }
+  HIST=$(mktemp /tmp/ufwlib-hist.XXXXXX)
+  BAN_HISTORY="$HIST" bs_history_append BANNED 1.2.3.4 "(9 conns) [oc-ban 2026-10-08 conn]" "2026-10-08 12:00:00" || { echo "FAIL: history append rc"; rc=1; }
+  BAN_HISTORY="$HIST" bs_history_append EXPIRED 1.2.3.4 "(banned 2026-10-08, >30d)" "2026-11-07 12:00:00" || { echo "FAIL: history append rc2"; rc=1; }
+  [ "$(wc -l < "$HIST")" = "2" ] || { echo "FAIL: history line count"; rc=1; }
+  IFS=$'\t' read -r hts hact hip hdet < <(head -1 "$HIST")
+  [ "$hts" = "2026-10-08 12:00:00" ] && [ "$hact" = "BANNED" ] && [ "$hip" = "1.2.3.4" ] || { echo "FAIL: history fields"; rc=1; }
+  [ "$hdet" = "(9 conns) [oc-ban 2026-10-08 conn]" ] || { echo "FAIL: history detail"; rc=1; }
+  rm -f "$HIST"
   [ $rc = 0 ] && echo "ufwlib selftest: OK ($DENY_N banned parsed)"
   exit $rc
 fi

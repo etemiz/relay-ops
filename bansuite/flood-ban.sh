@@ -76,6 +76,18 @@ CONNTRACK_BIN=$(command -v conntrack 2>/dev/null || true)
 
 log() { echo "$(date '+%F %T') $*"; }
 
+# Lifecycle event: log to $BAN_LOG (rotating) AND append to the permanent
+# $BAN_HISTORY ledger (never rotated) when applying. Keep both timestamps equal.
+ban_event() {
+  local action="$1" ip="$2" rest="${3:-}" ts
+  ts=$(date '+%F %T')
+  echo "$ts $action $ip${rest:+ $rest}"
+  if [ "$MODE" = "APPLY" ]; then
+    bs_history_append "$action" "$ip" "$rest" "$ts" || \
+      log "WARN: ban-history append failed for $action $ip"
+  fi
+}
+
 # single instance guard (also blocks manual runs from overlapping the loop)
 # NOTE: no 2>/dev/null here - a persistent exec redirect to /dev/null would
 # swallow ALL stderr for the rest of the run and hide fatal errors
@@ -156,7 +168,7 @@ if [ "$HOURLY" = "1" ]; then
         echo "$out" | grep -q "Rule deleted" || \
           out=$(ufw --force delete deny from "$ip" to any 2>&1 </dev/null)
         if echo "$out" | grep -q "Rule deleted"; then
-          log "EXPIRED $ip (banned $d, >${BAN_TTL_DAYS}d)"
+          ban_event EXPIRED "$ip" "(banned $d, >${BAN_TTL_DAYS}d)"
           unset "BANNED[$ip]"; EXPIRED=$((EXPIRED + 1))
         else
           log "ERROR expiring $ip: $(echo "$out" | head -1)"
@@ -376,7 +388,7 @@ if [ "$MODE" = "APPLY" ]; then
       elif echo "$out" | grep -qi "error\|exception"; then
         log "ERROR banning $ip: $out"
       else
-        log "BANNED $ip ${qdetail:+($qdetail) }[$TAG $TODAY $qtype]"
+        ban_event BANNED "$ip" "${qdetail:+($qdetail) }[$TAG $TODAY $qtype]"
         BANNED[$ip]=1; KILL[$ip]=1; KILLBAN[$ip]=1
         BANSN=$((BANSN + 1))
         case "$qtype" in
