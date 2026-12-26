@@ -74,8 +74,11 @@ def main():
     except Exception as e:
         print("fail health %s" % errstr(e))
         return 1
-    if code != 200 or not body.get("ok"):
+    if code != 200:
         print("fail health HTTP %s" % code)
+        return 1
+    if not isinstance(body, dict) or not body.get("ok"):
+        print("fail health bad response")
         return 1
 
     if not token:
@@ -88,9 +91,12 @@ def main():
     except Exception as e:
         print("fail auth %s" % errstr(e))
         return 1
-    npub = body.get("npub") if isinstance(body, dict) else None
-    if code != 200 or not isinstance(npub, str) or not npub.startswith("npub1"):
+    if code != 200:
         print("fail auth HTTP %s" % code)
+        return 1
+    npub = body.get("npub") if isinstance(body, dict) else None
+    if not isinstance(npub, str) or not npub.startswith("npub1"):
+        print("fail auth bad response")
         return 1
 
     print("ok health=%.0fms auth=ok" % ms)

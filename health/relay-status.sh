@@ -368,7 +368,7 @@ wave_stats() { # $1=log -> "rate|distinct"
 # ========================= gather =========================
 
 # ---- processes (cwd-filtered so strays from builds/tests never match) ----
-cwd_pids() { local w="$1"; shift; local p; for p in "$@"; do
+cwd_pids() { local w="${1:-}"; [ "$w" != "/" ] && w="${w%/}"; shift; local p; for p in "$@"; do
   [ "$(readlink /proc/$p/cwd 2>/dev/null)" = "$w" ] && echo $p; done; }
 pid_pattern() { # $1=pgrep -f regex -> first pid
   [ -n "$1" ] || return 0
@@ -865,6 +865,7 @@ case "$CONN_CAP" in ''|*[!0-9]*) CONN_CAP=$CONN_CAP_DEFAULT ;; esac
 # ---- conn flood + disk (shared) ----
 c_cap=$(ss -tn state established "( sport = :${FRONT_PORT} )" 2>/dev/null | awk -v cap="$CONN_CAP" 'NR>1{split($4,a,":"); c[a[1]]++} END{n=0; for(i in c) if(c[i]>=cap) n++; print n+0}')
 dfout=$(df --output=pcent "$DISK_PATH" 2>/dev/null | tail -1 | tr -dc '0-9')
+case "$dfout" in ''|*[!0-9]*) dfout="" ;; esac
 
 # ---- system memory + swap (shared) ----
 # MemAvailable is the real "free" signal on this host: it keeps most RAM in
@@ -1041,7 +1042,7 @@ if [ -n "$st_dir" ]; then
   llm_fresh=0
   if [ "$need_llm" = "1" ]; then
     if [ -f "$LLM_CACHE" ]; then
-      llm_age=$(( $(date +%s) - $(stat -c %Y "$LLM_CACHE" 2>/dev/null) ))
+      llm_age=$(( $(date +%s) - $(stat -c %Y "$LLM_CACHE" 2>/dev/null || echo 0) ))
     else
       llm_age=$LLM_PROBE_EVERY
     fi
@@ -1451,7 +1452,7 @@ if [ -n "$R2WARDEN_PID" ]; then
   flush_rows
   if [ -f "$WFLD" ]; then
     wtop=$(tail -200 "$WFLD" 2>/dev/null | awk '{print $2}' | sort | uniq -c | sort -rn | head -1)
-    wsz=$(stat -c %s "$WFLD" 2>/dev/null); [ "${wsz:-0}" -gt 209715200 ] && line warn "warden-flood.log $((wsz/1048576))MB - rotate/truncate soon"
+    wsz=$(stat -c %s "$WFLD" 2>/dev/null); [ "${wsz:-0}" -gt "$((FLOOD_LOG_WARN_MB * 1048576))" ] && line warn "warden-flood.log $((wsz/1048576))MB - rotate/truncate soon"
   fi
 else
   line crit "write-policy warden NOT running (plugin spawns on first write; send a test event or check $MLOG)"
@@ -1478,9 +1479,9 @@ if [ -n "$R2MUX_PID" ]; then
     line ok "mux close-wait $mcw"
   fi
 else
-  if [ "$mcw" -gt 2000 ]; then
+  if [ "$mcw" -gt "$CLOSEWAIT_CRIT" ]; then
     line crit "close-wait $mcw - reaping spiral (wedge signature)"
-  elif [ "$mcw" -gt 300 ]; then
+  elif [ "$mcw" -gt "$CLOSEWAIT_WARN" ]; then
     line warn "close-wait $mcw - growing"
   else
     line ok "close-wait $mcw"
@@ -1732,7 +1733,9 @@ else
 fi
 flush_rows
 
-if [ "$dfout" -ge "$DISK_CRIT_PCT" ]; then line crit "disk ${dfout}%"
+if [ -z "$dfout" ]; then
+  line info "disk usage n/a for $DISK_PATH"
+elif [ "$dfout" -ge "$DISK_CRIT_PCT" ]; then line crit "disk ${dfout}%"
 elif [ "$dfout" -ge "$DISK_WARN_PCT" ]; then line warn "disk ${dfout}%"
 else line ok "disk ${dfout}%"; fi
 

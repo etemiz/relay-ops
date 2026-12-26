@@ -78,12 +78,18 @@ def main():
         print("fail models %s" % errstr(e))
         return 1
 
+    if not isinstance(meta, dict):
+        print("fail models bad response")
+        return 1
     models = meta.get("data") or []
+    if not isinstance(models, list):
+        print("fail models bad response")
+        return 1
     n = len(models)
     found = False
     status = "unknown"
     for m in models:
-        if m.get("id") == args.model:
+        if isinstance(m, dict) and m.get("id") == args.model:
             found = True
             st = m.get("status") or {}
             if isinstance(st, dict) and st.get("value"):
