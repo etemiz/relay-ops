@@ -42,6 +42,81 @@ func feedTsSet(t *testing.T, f *feedWriter) map[int64]bool {
 	return out
 }
 
+func TestFeedRawEventSelection(t *testing.T) {
+	f, err := openFeed(filepath.Join(t.TempDir(), "feed.mdb"), 1<<30, 1000, 128*1024, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	raw := json.RawMessage(`{"id":"x","kind":1,"content":"hello"}`)
+	now := time.Unix(1_800_000_000, 0)
+	cases := []struct {
+		name      string
+		verdict   string
+		reason    string
+		kind      int64
+		wantEvent bool
+	}{
+		{"accept-persistent", "accept", "", 1, true},
+		{"accept-daily-warn", "accept", "daily-warn", 0, true},
+		{"accept-ephemeral", "accept", "", 20001, false},
+		{"reject-plain", "reject", "ladder-reject", 1, false},
+		{"shadow-plain", "shadow", "similar-shadow", 1, false},
+		{"shadow-barzakh", "shadow", "barzakh", 42, true},
+		{"reject-barzakh-score", "reject", "barzakh-score", 42, true},
+		{"shadow-strike", "shadow", "strike", 1, true},
+		{"shadow-force", "shadow", "adj-force-shadow", 1, true},
+		{"reject-1984", "reject", "ladder-reject", 1984, true},
+		{"shadow-ephemeral-strike", "shadow", "strike", 20001, true},
+	}
+	for i, c := range cases {
+		ev := &eventFields{ID: fmt.Sprintf("%064x", i+1), Pubkey: pkHex(1), Kind: c.kind}
+		f.Write(c.verdict, c.reason, ev, "1.2.3.4", raw, now.Add(time.Duration(i)*time.Second), &traceData{})
+	}
+	f.Flush()
+	seen := 0
+	if err := f.db.Iter(nil, func(k, v []byte) bool {
+		var row feedRow
+		if err := json.Unmarshal(v, &row); err != nil {
+			t.Fatal(err)
+		}
+		idx := int(row.Seq) - 1
+		if idx < 0 || idx >= len(cases) {
+			t.Fatalf("unexpected seq %d", row.Seq)
+		}
+		c := cases[idx]
+		gotEvent := len(row.Event) > 0 && string(row.Event) != "null"
+		if gotEvent != c.wantEvent {
+			t.Errorf("%s: event present=%v want %v", c.name, gotEvent, c.wantEvent)
+		}
+		if rawHasEventField(v) != c.wantEvent {
+			t.Errorf("%s: JSON event field present=%v want %v", c.name, rawHasEventField(v), c.wantEvent)
+		}
+		if row.Trace == nil {
+			t.Errorf("%s: trace should be preserved", c.name)
+		}
+		if row.Reason != c.reason || row.Verdict != c.verdict || row.Kind != c.kind || row.IP != "1.2.3.4" {
+			t.Errorf("%s: metadata changed: %+v", c.name, row)
+		}
+		seen++
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if seen != len(cases) {
+		t.Fatalf("saw %d rows, want %d", seen, len(cases))
+	}
+}
+
+func rawHasEventField(v []byte) bool {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(v, &m); err != nil {
+		return false
+	}
+	_, ok := m["event"]
+	return ok
+}
+
 func TestFeedRowTs(t *testing.T) {
 	cases := []struct {
 		in string

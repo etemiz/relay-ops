@@ -5,8 +5,13 @@ package main
 // Row layout (key = 8-byte BE seq, monotonic):
 //   {"seq":N,"ts":unix,"verdict":"accept|reject|shadow","reason":"...",
 //    "kind":K,"pubkey":"<hex>","ip":"<src>","id":"<event id>",
-//    "event":{...raw event...},
+//    "event":{...raw event, omitted when no consumer needs it...},
 //    "trace":{...decision record when [feed] trace = true...}}
+//
+// Raw-event policy (261226): keep the full event only for accepted
+// persistent events, kind 1984, barzakh* rows and force-rescore rows
+// (strike / adj-force-shadow). Accepted ephemeral (20000-29999) and plain
+// reject/shadow rows keep metadata + trace only.
 //
 // trace = the numbers each pipeline stage saw when it made its call
 // (wot score, adj tuples, penalty breakdown, ladder spent/lim, LSH
@@ -35,6 +40,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -149,8 +155,27 @@ type feedRow struct {
 	Pubkey  string          `json:"pubkey"`
 	IP      string          `json:"ip"`
 	ID      string          `json:"id"`
-	Event   json.RawMessage `json:"event"`
+	Event   json.RawMessage `json:"event,omitempty"`
 	Trace   *traceData      `json:"trace,omitempty"`
+}
+
+// feedNeedsRawEvent reports whether the full raw event JSON is needed by a
+// consumer. discernd only reads raw events for accepted persistent events,
+// kind-1984 reports, barzakh rows and force-rescore rows (strike /
+// adj-force-shadow); its ev_pubk map is rebuilt from top-level row metadata
+// when event is omitted. Accepted ephemeral kinds (20000-29999) are kept in
+// strfry's RAM store and ignored by discernd, so their raw payload is omitted.
+func feedNeedsRawEvent(verdict, reason string, ev *eventFields) bool {
+	if ev.Kind == 1984 {
+		return true
+	}
+	if strings.HasPrefix(reason, "barzakh") || reason == "adj-force-shadow" || reason == "strike" {
+		return true
+	}
+	if verdict == "accept" && !(ev.Kind >= 20000 && ev.Kind < 30000) {
+		return true
+	}
+	return false
 }
 
 // Write appends a row for a decided event. verdict: "accept" (always
@@ -173,6 +198,9 @@ func (f *feedWriter) Write(verdict, reason string, ev *eventFields, ip string, r
 		}
 		if len(rawEvent) > f.maxEvent {
 			rawEvent = json.RawMessage(`{}`) // oversized: keep the row, drop the payload
+		}
+		if !feedNeedsRawEvent(verdict, reason, ev) {
+			rawEvent = nil // metadata + trace only; discernd does not need it
 		}
 
 		if verdict != "accept" {

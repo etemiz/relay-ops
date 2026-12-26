@@ -44,7 +44,11 @@ client-visible reject band, shadow-ish reject with message, and a 3-strike
 ## LMDB ownership
 
 - Owns read/write: `counters.mdb` (per-pubkey/per-IP/day/week budgets) and
-  `feed.mdb` (all verdicts + source info + optional decision trace).
+  `feed.mdb` (all verdicts + source info + optional decision trace). Feed
+  rows carry the full raw event only when a consumer needs it: accepted
+  persistent events, kind-1984 reports, `barzakh*` rows, and force-rescore
+  rows (`strike` / `adj-force-shadow`); accepted ephemeral kinds and plain
+  reject/shadow rows keep metadata + trace only (`event` omitted).
 - Reads only: `wot-db` from the WoT builder and `discern.mdb` from discernd.
 - One writer per environment is mandatory; warden never writes discernd's or
   the WoT builder's databases.
