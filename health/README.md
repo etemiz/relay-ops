@@ -14,7 +14,7 @@ be called from cron, systemd timers, monitoring agents, or the panel.
 | `relay-readprobe.py` | Read-path probe: one broad kind-1 REQ, reports time to first EVENT, count, total time and events/s. | `websocket-client` |
 | `relay-llmprobe.py` | OpenAI-compatible LLM endpoint: `GET /models` (reachability + configured model) and a tiny `POST /chat/completions` inference. | stdlib only |
 | `relay-bunkerprobe.py` | Remote signer service: `GET /health` and optionally `GET /npub` with `BUNKER_TOKEN` from the environment. Never POSTs `/sign`. | stdlib only |
-| `relay-status.sh` | One-shot colored panel for `watch -c -n 30 ./relay-status.sh`: spawns the probes above, parses strfry metrics, warden state, logs, sockets, host checks, and appends one JSON record per run. | `bash`, probes above |
+| `relay-status.sh` | One-shot colored panel for `watch -c -n 30 ./relay-status.sh`: spawns the probes above, parses strfry metrics, warden state, logs, sockets, host checks, and appends one JSON record per run. | `bash`, `flock`, probes above |
 
 ## Install dependencies
 
@@ -88,3 +88,8 @@ The panel and probes never store keys or tokens. `relay-bunkerprobe.py`
 receives `BUNKER_TOKEN` only through the process environment; the panel reads
 it from the configured systemd env file without logging or echoing it.
 Nothing in this directory contains site-specific paths, IPs or hostnames.
+
+The panel runs every Python helper with the configured `PY` interpreter. It
+locks `$STATE.lock` while reading and updating the state, so concurrent panel
+instances share the same rate and stall timers safely. Leave that lock file in
+place while the panel is in use.

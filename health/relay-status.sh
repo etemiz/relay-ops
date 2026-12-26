@@ -503,8 +503,8 @@ if [ "$wot_mtime" -gt 0 ]; then
 fi
 if [ -n "$wot_age" ]; then wot_age_disp="$(( wot_age / 60 ))m"; else wot_age_disp="n/a"; fi
 wot_entries=""; wot_reader=0
-if [ "$ENABLE_WOT" = "1" ] && [ -d "$WOT_DB" ] && [ -x "$WSTATS" ]; then
-  eval "$("$WSTATS" --discern "" --feed "" --wot-db "$WOT_DB" 2>/dev/null)"
+if [ "$ENABLE_WOT" = "1" ] && [ -d "$WOT_DB" ] && [ -f "$WSTATS" ]; then
+  eval "$("$PY" "$WSTATS" --discern "" --feed "" --wot-db "$WOT_DB" 2>/dev/null)"
   wot_entries=${wot_entries:-""}; wot_reader=${wot_reader_cleared:-0}
 fi
 case "$wot_entries" in ''|*[!0-9]*) wot_entries="" ;; esac
@@ -535,6 +535,11 @@ case "$lbl" in ''|*[!0-9]*) lbl=""; ;; esac   # header-only output = not listeni
 case "$mbl" in ''|*[!0-9]*) mbl=""; ;; esac
 
 # ---- flood stats (log-based, state-file deltas) ----
+# Serialize the whole state read/modify/write cycle across panel instances.
+if ! exec {state_lock_fd}>"$STATE.lock" || ! flock -x "$state_lock_fd"; then
+  echo "relay-status: cannot lock state file $STATE" >&2
+  exit 1
+fi
 now=$(date +%s)
 last_rl=0; last_sh=0; last_rlm=0; last_shm=0; last_lins=0; last_mins=0; last_lseq=0; last_fseq=0; last_ts=0
 last_lsent=0; last_msent=0
@@ -669,7 +674,7 @@ eval $(wp_checks "$MLOG" | sed 's/^/m_/')
 stack_stats() { # $1=discern.mdb $2=feed.mdb $3=strfry db dir [$4=historical strfry db dir] -> hb/feed/reader tokens
   local extra=()
   [ -n "${4:-}" ] && extra=(--strfry-db-hist "$4")
-  "$WSTATS" --discern "$1" --feed "$2" --strfry-db "$3" "${extra[@]}" 2>/dev/null
+  "$PY" "$WSTATS" --discern "$1" --feed "$2" --strfry-db "$3" "${extra[@]}" 2>/dev/null
 }
 stack_assign() { # $1=prefix $2="k=v k=v ..." -> <prefix>_<k>=v, feed_seq -> <prefix>_seq
   local kv
@@ -681,10 +686,13 @@ stack_assign() { # $1=prefix $2="k=v k=v ..." -> <prefix>_<k>=v, feed_seq -> <pr
   done
 }
 l_hb_age=""; l_hb_status=""; l_seq=""; l_feed_entries=0; l_reader_cleared=0
-stack_assign l "$(stack_stats "$R1_DISCERN_DB" "$R1_FEED_DB" "$R1_STRFRY_DB")"
+l_stack_stats=$(stack_stats "$R1_DISCERN_DB" "$R1_FEED_DB" "$R1_STRFRY_DB")
+stack_assign l "$l_stack_stats"
 m_hb_age=""; m_hb_status=""; m_seq=""; m_feed_entries=0; m_reader_cleared=0; m_reader_cleared_hist=0
+m_stack_stats=""
 if [ "$R2_ENABLED" = "1" ]; then
-  stack_assign m "$(stack_stats "$R2_DISCERN_DB" "$R2_FEED_DB" "$R2_STRFRY_DB" "${R2_STRFRY_DB_HIST:-}")"
+  m_stack_stats=$(stack_stats "$R2_DISCERN_DB" "$R2_FEED_DB" "$R2_STRFRY_DB" "${R2_STRFRY_DB_HIST:-}")
+  stack_assign m "$m_stack_stats"
 fi
 
 l_dbsz=$(stat -c %s "$R1_STRFRY_DB/data.mdb" 2>/dev/null); l_dbsz=${l_dbsz:-0}
@@ -707,9 +715,19 @@ warden_mem() { # $1=pid $2=feed env dir $3=warden.toml
     rfile=$(awk '/^RssFile:/{print $2}' "/proc/$pid/status" 2>/dev/null)
   fi
   fsz=$(stat -c %s "$fdir/data.mdb" 2>/dev/null)
-  map=$(awk '/^[[:space:]]*map_size[[:space:]]*=/{v=$0; sub(/^[^=]*=/,"",v); sub(/#.*/,"",v); gsub(/[^0-9]/,"",v); print v; exit}' "$cfg" 2>/dev/null)
+  if [ -r "$cfg" ]; then
+    map=$(awk '
+      /^[[:space:]]*\[/ { in_db = ($0 ~ /^[[:space:]]*\[db\][[:space:]]*(#.*)?$/) }
+      in_db && /^[[:space:]]*map_size[[:space:]]*=/ {
+        v=$0; sub(/^[^=]*=/,"",v); sub(/#.*/,"",v); gsub(/[[:space:]_]/,"",v)
+        if (v ~ /^[0-9]+$/) print v
+        found=1; exit
+      }
+      END { if (!found) print "10737418240" }
+    ' "$cfg" 2>/dev/null)
+  fi
   printf "rss='%s'\nanon='%s'\nrfile='%s'\nfsz='%s'\nmap='%s'\n" \
-    "${rss:-0}" "${anon:-0}" "${rfile:-0}" "${fsz:-0}" "${map:-103079215104}"
+    "${rss:-0}" "${anon:-0}" "${rfile:-0}" "${fsz:-0}" "$map"
 }
 eval $(warden_mem "$R1WARDEN_PID" "$R1_FEED_DB" "$R1_WARDEN_TOML" | sed 's/^/l_/')
 if [ "$R2_ENABLED" = "1" ]; then
@@ -758,27 +776,31 @@ read l_db_rate l_db_win l_db_out l_db_ts <<< "$(size_growth "$now" "$l_dbsz" "${
 read m_db_rate m_db_win m_db_out m_db_ts <<< "$(size_growth "$now" "$m_dbsz" "${last_mdbsz:-0}" "${m_db_base_ts:-0}")"
 
 warden_mem_line() { # $1=rssKB $2=anonKB $3=rfileKB $4=feedBytes $5=mapBytes $6=fszB/h $7=entries/h $8=rate_window_s $9=entries
-  local rss=${1:-0} anon=${2:-0} rfile=${3:-0} fsz=${4:-0} map=${5:-1}
+  local rss=${1:-0} anon=${2:-0} rfile=${3:-0} fsz=${4:-0} map=${5:-}
   local frate=${6:-0} erate=${7:-0} win=${8:-0} entries=${9:-0}
-  [ "$map" -gt 0 ] || map=1
-  local mapg=$(( map / 1073741824 )) feedg=$(( fsz / 1073741824 ))
-  local pct=$(( fsz * 100 / map )) head=$(( (map - fsz) / 1073741824 ))
-  [ "$head" -lt 0 ] && head=0
+  local feedg=$(( fsz / 1073741824 )) mapg pct
   local gtxt etxt rows
   gtxt=$(awk -v b="$frate" 'BEGIN{printf "+%.1fGB/h", b/1e9}')
   etxt=$(awk -v n="$erate" 'BEGIN{if(n>=1000000) printf "+%.2fM/h",n/1e6; else if(n>=1000) printf "+%.0fk/h",n/1e3; else printf "+%d/h",n}')
   rows=$(awk -v n="$entries" 'BEGIN{if(n>=1000000) printf "%.2fM",n/1e6; else if(n>=1000) printf "%.1fk",n/1e3; else printf "%d",n}')
   line info "rss $(rss_gb "$rss") (anon $(rss_gb "$anon"))"
-  line info "feed ${feedg}/${mapg}G ${pct}% rows ${rows}"
+  if [[ "$map" =~ ^[0-9]+$ ]] && [ "$map" -gt 0 ]; then
+    mapg=$(( map / 1073741824 )); pct=$(( fsz * 100 / map ))
+    line info "feed ${feedg}/${mapg}G ${pct}% rows ${rows}"
+  else
+    pct=""
+    line info "feed ${feedg}G rows ${rows}"
+    line warn "warden feed map_size unavailable - cannot assess MAP_FULL risk"
+  fi
   [ "$anon" -ge "$FEED_ANON_WARN_KB" ] && line warn "warden anon RSS $(( anon / 1024 ))MB - Go heap growing (not LMDB mmap)"
   if [ "$frate" -ge "$FEED_GROW_CRIT_BPH" ] && [ "$win" -ge 120 ]; then
     line crit "warden feed growing ${gtxt} - stale reader / fragmentation / payload surge; reader_check + compact"
   elif [ "$frate" -ge "$FEED_GROW_WARN_BPH" ] && [ "$erate" -lt "$FEED_GROW_FLAT_E" ] && [ "$win" -ge 300 ]; then
     line warn "warden feed growing ${gtxt} with flat entries (+${erate}/h) - stale LMDB reader or fragmentation?"
   fi
-  if [ "$pct" -ge "$FEED_MAP_CRIT_PCT" ]; then
+  if [ -n "$pct" ] && [ "$pct" -ge "$FEED_MAP_CRIT_PCT" ]; then
     line crit "warden feed at ${pct}% of map_size - MDB_MAP_FULL risk, compact or raise map_size"
-  elif [ "$pct" -ge "$FEED_MAP_WARN_PCT" ]; then
+  elif [ -n "$pct" ] && [ "$pct" -ge "$FEED_MAP_WARN_PCT" ]; then
     line warn "warden feed at ${pct}% of map_size - high-water growing, plan compaction"
   fi
 }
@@ -797,19 +819,23 @@ m_seq_rate=$(( (m_seq - last_fseq) / dt )); [ "$m_seq_rate" -lt 0 ] && m_seq_rat
 # Stall timers are computed once, before the state write, so they persist
 # across runs; render only reads them. Insertion stalls are gated on the
 # relay process being alive.
+stall_start=$now
+[ "$last_ts" -gt 0 ] && [ "$last_ts" -le "$now" ] && stall_start=$last_ts
 l_seq_stall=0; l_seq_lstall=0; m_seq_stall=0; m_seq_lstall=0
 if [ "$l_seq" -gt 0 ]; then
-  if [ "$l_seq" -eq "$last_lseq" ] && [ "$dt" -ge "$STALL_WARN" ]; then
-    [ -z "$l_stall_since" ] && l_stall_since=$now
-    l_seq_stall=1; l_seq_lstall=$(( now - l_stall_since ))
+  if [ "$l_seq" -eq "$last_lseq" ]; then
+    : "${l_stall_since:=$stall_start}"
+    l_seq_lstall=$(( now - l_stall_since ))
+    [ "$l_seq_lstall" -ge "$STALL_WARN" ] && l_seq_stall=1
   elif [ "$l_seq" -ne "$last_lseq" ]; then
     l_stall_since=""
   fi
 fi
 if [ "$m_seq" -gt 0 ]; then
-  if [ "$m_seq" -eq "$last_fseq" ] && [ "$dt" -ge "$STALL_WARN" ]; then
-    [ -z "$m_stall_since" ] && m_stall_since=$now
-    m_seq_stall=1; m_seq_lstall=$(( now - m_stall_since ))
+  if [ "$m_seq" -eq "$last_fseq" ]; then
+    : "${m_stall_since:=$stall_start}"
+    m_seq_lstall=$(( now - m_stall_since ))
+    [ "$m_seq_lstall" -ge "$STALL_WARN" ] && m_seq_stall=1
   elif [ "$m_seq" -ne "$last_fseq" ]; then
     m_stall_since=""
   fi
@@ -822,9 +848,10 @@ l_ins_rot=0; m_ins_rot=0
 [ "$m_ins_raw" -lt 0 ] && m_ins_rot=1
 l_ins_stall=0; l_ins_lstall=0; m_ins_stall=0; m_ins_lstall=0
 if [ -n "$R1_PID" ] && [ -f "$LLOG" ] && [ "$l_ins_rot" = "0" ]; then
-  if [ "$l_ins_raw" -eq 0 ] && [ "$dt" -ge "$STALL_WARN" ]; then
-    [ -z "$l_ins_stall_since" ] && l_ins_stall_since=$now
-    l_ins_stall=1; l_ins_lstall=$(( now - l_ins_stall_since ))
+  if [ "$l_ins_raw" -eq 0 ]; then
+    : "${l_ins_stall_since:=$stall_start}"
+    l_ins_lstall=$(( now - l_ins_stall_since ))
+    [ "$l_ins_lstall" -ge "$STALL_WARN" ] && l_ins_stall=1
   elif [ "$l_ins_raw" -gt 0 ]; then
     l_ins_stall_since=""
   fi
@@ -832,9 +859,10 @@ else
   l_ins_stall_since=""
 fi
 if [ -n "$R2_PID" ] && [ -f "$MLOG" ] && [ "$m_ins_rot" = "0" ]; then
-  if [ "$m_ins_raw" -eq 0 ] && [ "$dt" -ge "$STALL_WARN" ]; then
-    [ -z "$m_ins_stall_since" ] && m_ins_stall_since=$now
-    m_ins_stall=1; m_ins_lstall=$(( now - m_ins_stall_since ))
+  if [ "$m_ins_raw" -eq 0 ]; then
+    : "${m_ins_stall_since:=$stall_start}"
+    m_ins_lstall=$(( now - m_ins_stall_since ))
+    [ "$m_ins_lstall" -ge "$STALL_WARN" ] && m_ins_stall=1
   elif [ "$m_ins_raw" -gt 0 ]; then
     m_ins_stall_since=""
   fi
@@ -856,6 +884,8 @@ fi
 
 l_sent_state=${l_sent:-$last_lsent}; m_sent_state=${m_sent:-$last_msent}
 echo "last_ts=$now last_rl=$l_rl last_sh=$l_sh last_rlm=$m_rl last_shm=$m_sh last_lins=$l_ins last_mins=$m_ins last_lephe=$l_ephe last_mephe=$m_ephe last_lsent=$l_sent_state last_msent=$m_sent_state last_lseq=$l_seq last_fseq=$m_seq last_lfsz=$l_base_out last_mfsz=$m_base_out last_lentries=$l_ent_out last_mentries=$m_ent_out l_base_ts=$l_base_ts_out m_base_ts=$m_base_ts_out last_ldbsz=$l_db_out last_mdbsz=$m_db_out l_db_base_ts=$l_db_ts m_db_base_ts=$m_db_ts l_stall_since=$l_stall_since m_stall_since=$m_stall_since l_ins_stall_since=$l_ins_stall_since m_ins_stall_since=$m_ins_stall_since m_delq_since=$m_delq_since last_mx_hist_down=$mx_hist_down last_nic_rx=$nic_rx_bytes last_nic_tx=$nic_tx_bytes last_nic_ts=$now" > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"
+flock -u "$state_lock_fd"
+exec {state_lock_fd}>&-
 
 # connflood tracks the real nginx/flood-ban conn cap (CONN_THRESHOLD in
 # bansuite.conf) when available.
@@ -1002,13 +1032,13 @@ fi
 st_dir=""; l_st=""; m_st=""; l_pst=""; m_pst=""; l_rd=""; m_rd=""; llm_rd=""; llm_fresh=0; llm_age=""; bunker_rd=""
 st_lp=""; st_mp=""; st_lpp=""; st_mpp=""; st_lr=""; st_mr=""; st_llm=""; st_bunker=""
 need_selftest=0
-[ "$SELF_SKIP" != "1" ] && [ -f "$SELFTEST" ] && { [ -n "$R1_PID" ] || [ -n "$R2_PID" ]; } && need_selftest=1
+[ "$SELF_SKIP" != "1" ] && { [ -n "$R1_PID" ] || [ -n "$R2_PID" ]; } && need_selftest=1
 need_read=0
-[ "$READ_SKIP" != "1" ] && [ -f "$READPROBE" ] && { [ -n "$R1_PID" ] || [ -n "$R2_PID" ]; } && need_read=1
+[ "$READ_SKIP" != "1" ] && { [ -n "$R1_PID" ] || [ -n "$R2_PID" ]; } && need_read=1
 need_llm=0
-[ -n "$llm_base" ] && [ -n "$llm_model" ] && [ -f "$LLMPROBE" ] && need_llm=1
+[ -n "$llm_base" ] && [ -n "$llm_model" ] && need_llm=1
 need_bunker=0
-[ -n "$bunker_url" ] && [ -f "$BUNKERPROBE" ] && need_bunker=1
+[ -n "$bunker_url" ] && need_bunker=1
 if [ "$need_selftest" = "1" ] || [ "$need_read" = "1" ] || [ "$need_llm" = "1" ] || [ "$need_bunker" = "1" ]; then
   st_dir=$(mktemp -d /tmp/relay-status-st.XXXXXX 2>/dev/null)
 fi
@@ -1041,13 +1071,18 @@ if [ -n "$st_dir" ]; then
   # LLM_PROBE_EVERY seconds and reuse the cached result in between.
   llm_fresh=0
   if [ "$need_llm" = "1" ]; then
-    if [ -f "$LLM_CACHE" ]; then
+    if [ ! -f "$LLMPROBE" ]; then
+      llm_fresh=1
+      llm_rd="fail helper unavailable"
+    elif [ -f "$LLM_CACHE" ]; then
       llm_age=$(( $(date +%s) - $(stat -c %Y "$LLM_CACHE" 2>/dev/null || echo 0) ))
     else
       llm_age=$LLM_PROBE_EVERY
     fi
-    [ "$llm_age" -lt 0 ] && llm_age=$LLM_PROBE_EVERY
-    if [ "$llm_age" -ge "$LLM_PROBE_EVERY" ]; then
+    [ -n "$llm_age" ] && [ "$llm_age" -lt 0 ] && llm_age=$LLM_PROBE_EVERY
+    if [ "$llm_fresh" = "1" ]; then
+      : # Missing helper is a failure even if a cached success exists.
+    elif [ "$llm_age" -ge "$LLM_PROBE_EVERY" ]; then
       ( "$PY" "$LLMPROBE" --base-url "$llm_base" --model "$llm_model" >"$st_dir/llm.out" 2>"$st_dir/llm.err" ) &
       st_llm=$!
       llm_fresh=1
@@ -1076,7 +1111,10 @@ if [ -n "$st_dir" ]; then
   m_rd=$(cat "$st_dir/r2-read.out" 2>/dev/null)
   bunker_rd=$(cat "$st_dir/bunker.out" 2>/dev/null)
   if [ "$llm_fresh" = "1" ]; then
-    llm_rd=$(cat "$st_dir/llm.out" 2>/dev/null)
+    if [ -n "$st_llm" ]; then
+      llm_rd=$(cat "$st_dir/llm.out" 2>/dev/null)
+      [ -n "$llm_rd" ] || llm_rd="fail helper produced no result"
+    fi
     [ -n "$llm_rd" ] && printf '%s\n' "$llm_rd" > "$LLM_CACHE" 2>/dev/null
     llm_age=0
   fi
@@ -1153,6 +1191,7 @@ grp "write"
 
 if [ -n "$R1WARDEN_PID" ]; then
   line ok "warden $R1WARDEN_PID $(short_up "$R1W_UP")"
+  [ -z "$l_stack_stats" ] && line warn "warden LMDB stats unavailable (check $WSTATS and $PY)"
   warden_mem_line "$l_rss" "$l_anon" "$l_rfile" "$l_fsz" "$l_map" "$l_fsz_rate" "$l_ent_rate" "$l_win" "$l_feed_entries"
   # A live plugin process is not proof writes pass: the feed env can be
   # wedged while the plugin still answers "internal error".
@@ -1277,18 +1316,20 @@ fi
 [ -n "$l_sent" ] && line info "sent ${l_sent_rate}/s to clients"
 flush_rows
 grp "probes"
-if [ -n "$R1_PID" ] && [ "$SELF_SKIP" != "1" ]; then
-  case "$l_st" in
-    ok\ *) line ok "self eph ${l_st#ok }ms" ;;
-    fail*) line crit "self eph FAILED (${PROBE_TIMEOUT}s): ${l_st#fail }" ;;
-    *) line crit "write self-test (ephemeral): helper produced no result (check $SELFTEST)" ;;
-  esac
-  case "$l_pst" in
-    ok\ *) line ok "self per ${l_pst#ok }ms" ;;
-    fail*) line crit "self per FAILED (${PROBE_TIMEOUT}s): ${l_pst#fail }" ;;
-    *) line crit "write self-test (persistent): helper produced no result (check $SELFTEST)" ;;
-  esac
-  [ "$READ_SKIP" != "1" ] && [ -f "$READPROBE" ] && read_line "$l_rd"
+if [ -n "$R1_PID" ]; then
+  if [ "$SELF_SKIP" != "1" ]; then
+    case "$l_st" in
+      ok\ *) line ok "self eph ${l_st#ok }ms" ;;
+      fail*) line crit "self eph FAILED (${PROBE_TIMEOUT}s): ${l_st#fail }" ;;
+      *) line crit "write self-test (ephemeral): helper produced no result (check $SELFTEST)" ;;
+    esac
+    case "$l_pst" in
+      ok\ *) line ok "self per ${l_pst#ok }ms" ;;
+      fail*) line crit "self per FAILED (${PROBE_TIMEOUT}s): ${l_pst#fail }" ;;
+      *) line crit "write self-test (persistent): helper produced no result (check $SELFTEST)" ;;
+    esac
+  fi
+  [ "$READ_SKIP" != "1" ] && read_line "$l_rd"
   [ -n "$R1MET" ] && render_writer_metrics "$R1MET"
 fi
 
@@ -1389,6 +1430,7 @@ grp "write"
 
 if [ -n "$R2WARDEN_PID" ]; then
   line ok "warden $R2WARDEN_PID $(short_up "$R2W_UP")"
+  [ -z "$m_stack_stats" ] && line warn "warden LMDB stats unavailable (check $WSTATS and $PY)"
   warden_mem_line "$m_rss" "$m_anon" "$m_rfile" "$m_fsz" "$m_map" "$m_fsz_rate" "$m_ent_rate" "$m_win" "$m_feed_entries"
   [ "${m_mapfull:-0}" -gt 0 ] && line crit "warden LMDB MAP_FULL ${m_mapfull}x in recent log - feed env wedged at mapsize cap; raise [db] map_size in warden.toml"
   [ "${m_readto:-0}" -gt 0 ] && line crit "warden plugin TIMED OUT ${m_readto}x in recent log - writes rejected 'internal error' (10s respawn loop)"
@@ -1517,18 +1559,20 @@ fi
 [ -n "$m_sent" ] && line info "sent ${m_sent_rate}/s to clients"
 flush_rows
 grp "probes"
-if [ -n "$R2_PID" ] && [ "$SELF_SKIP" != "1" ]; then
-  case "$m_st" in
-    ok\ *) line ok "self eph ${m_st#ok }ms" ;;
-    fail*) line crit "self eph FAILED (${PROBE_TIMEOUT}s): ${m_st#fail }" ;;
-    *) line crit "write self-test (ephemeral): helper produced no result (check $SELFTEST)" ;;
-  esac
-  case "$m_pst" in
-    ok\ *) line ok "self per ${m_pst#ok }ms" ;;
-    fail*) line crit "self per FAILED (${PROBE_TIMEOUT}s): ${m_pst#fail }" ;;
-    *) line crit "write self-test (persistent): helper produced no result (check $SELFTEST)" ;;
-  esac
-  [ "$READ_SKIP" != "1" ] && [ -f "$READPROBE" ] && read_line "$m_rd"
+if [ -n "$R2_PID" ]; then
+  if [ "$SELF_SKIP" != "1" ]; then
+    case "$m_st" in
+      ok\ *) line ok "self eph ${m_st#ok }ms" ;;
+      fail*) line crit "self eph FAILED (${PROBE_TIMEOUT}s): ${m_st#fail }" ;;
+      *) line crit "write self-test (ephemeral): helper produced no result (check $SELFTEST)" ;;
+    esac
+    case "$m_pst" in
+      ok\ *) line ok "self per ${m_pst#ok }ms" ;;
+      fail*) line crit "self per FAILED (${PROBE_TIMEOUT}s): ${m_pst#fail }" ;;
+      *) line crit "write self-test (persistent): helper produced no result (check $SELFTEST)" ;;
+    esac
+  fi
+  [ "$READ_SKIP" != "1" ] && read_line "$m_rd"
   [ -n "$R2MET" ] && render_writer_metrics "$R2MET"
 fi
 
@@ -1586,6 +1630,10 @@ if [ "$need_llm" = "1" ] || [ "${#DISCERN_TOMLS[@]}" -gt 0 ] 2>/dev/null; then
         llm_ok=0
         line warn "llm configured model missing: ${llm_rd#fail nomodel }${llm_note}"
         ;;
+      fail\ helper*)
+        llm_ok=0
+        line crit "llm probe: ${llm_rd#fail helper } (check $LLMPROBE)${llm_note}"
+        ;;
       fail\ models*)
         llm_ok=0
         if [ "$llm_fail_streak" -ge "$LLM_FAIL_WARN" ]; then
@@ -1605,7 +1653,11 @@ if [ "$need_llm" = "1" ] || [ "${#DISCERN_TOMLS[@]}" -gt 0 ] 2>/dev/null; then
       *) line crit "llm probe: helper produced no result (check $LLMPROBE)" ;;
     esac
   else
-    line info "llm not probed (no llm_base_url/llm_model configured, or helper missing)"
+    if [ "$need_llm" = "1" ]; then
+      line crit "llm probe: helper produced no result (check $LLMPROBE)"
+    else
+      line info "llm not probed (no llm_base_url/llm_model configured)"
+    fi
   fi
 fi
 
@@ -1645,7 +1697,11 @@ if [ "$need_bunker" = "1" ] || [ -n "${BUNKER_URL:-}" ] || [ "${#BUNKER_ENV_FILE
       *) line crit "bunker probe: helper produced no result (check $BUNKERPROBE)" ;;
     esac
   else
-    line info "bunker not probed (no bunker_url configured, or helper missing)"
+    if [ "$need_bunker" = "1" ]; then
+      line crit "bunker probe: helper produced no result (check $BUNKERPROBE)"
+    else
+      line info "bunker not probed (no bunker_url configured)"
+    fi
   fi
 fi
 
