@@ -73,6 +73,7 @@ deploy to mom -> soak/watch -> only then consider lol.
 | **bansuite** | Bash | Producer/consumer flood ban: conn/req/warden/quota detectors queue candidate IPs; consumer bans via ufw (comment = ban date) and kills banned connections; hourly expiry + slip sweeps. ufw is the single source of truth. |
 | **bunker** | Python | Separate-machine HTTP signer for kind-1984 reports. Holds the relay identity `NSEC`; the relay box never does. Structurally scoped to kind-1984 only. |
 | **iprep** | Python | Long-term IP reputation ledger built from discernd's confirmed `score_log` findings, keyed by /32 and /24, with crash-safe cursors. Policy consumption is specified in `docs/iprep.md`. |
+| **health** | Bash + Python | Standalone health probes (LMDB heartbeat/feed/readers, write + read self-tests, LLM/bunker reachability) and a configurable terminal status panel with per-run JSON stats. See `health/README.md`. |
 | **sim** | Python | Replay harness: pushes historical event dumps through old and new policies, diffs verdicts, LLM-audits diffs, produces confusion matrices and go/no-go reports. |
 
 ## Data flow details
@@ -110,6 +111,7 @@ internal/         shared Go helpers (LMDB bindings, MinHash/LSH)
 bunker/           remote kind-1984 signer service
 iprep/            long-term IP reputation daemon + tests
 bansuite/         ufw flood-ban producer/consumer scripts
+health/           health probes + configurable terminal status panel
 sim/              replay/diff/audit/report tooling
 tests/e2e/        full warden <-> discernd <-> mock LLM integration tests
 ops/              secret scan, split migration, split-lab, runbooks
@@ -128,6 +130,7 @@ go build -o dist/relaymux ./mux/
 # Python integration/unit checks
 python3 tests/e2e/run_e2e.py
 python3 iprep/iprep_test.py
+python3 -m py_compile health/*.py
 
 # Shell tests
 bash bansuite/ufwlib.sh --selftest

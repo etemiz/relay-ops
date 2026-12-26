@@ -9,6 +9,7 @@ and never committed.
 | `warden.mom.example.toml` | warden | experimental relay defaults (first rollout) |
 | `warden.lol.example.toml` | warden | stable relay plan: higher limits, stricter `rep_fight`, smaller URL penalties |
 | `bansuite.example.conf` | bansuite scripts | paths to warden/strfry logs, thresholds, ban TTL, protection lists |
+| `relay-status.example.conf` | health/relay-status.sh | relay paths/ports/units, optional services, host checks for the health panel |
 
 Other component examples live beside their code:
 
