@@ -35,8 +35,11 @@ Config defaults live in `DEF` in `discernd.py`; a documented template is
   through the bunker.
 - **reports** — processes incoming kind-1984 events into `rep_fight`,
   weighted by reporter WoT, and logs every raw report in `reports`.
-- **decay** — hourly decay of reputations and punishment credits so
-  reformed senders regain limits over time.
+- **decay** — daily decay of reputations and punishment credits so
+  reformed senders regain limits over time. The configured hourly factors
+  are compounded over the time since the last sweep. A sweep applies the
+  entire interval to every balance, including credit added just before it;
+  therefore daily sweeps can decay new credit more than hourly sweeps.
 - **heartbeat** — writes `[ts u64][status u8]` into `meta` (0 ok,
   1 degraded when LLM circuit breaker is open, 2 down). warden uses this
   to fail closed on barzakh when discernd is unavailable.
@@ -53,6 +56,11 @@ heartbeat instead of wedging warden.
   `rep_npub`, `rep_ip24`, `text_state`, `score_log`, `reports`, `meta`).
 - Reads only: warden's `feed.mdb` and the WoT builder's `wot-db`.
 - Stale-reader checks run periodically on its own env.
+- `discern.mdb` is opened with `sync=False` (MDB_NOSYNC): it holds derived
+  state and score/report rows are archived hourly, so losing the last
+  seconds on a host crash is acceptable in exchange for much lower write
+  I/O. A finish/finding/report commits all its mutations in one LMDB
+  transaction, and the feed cursor is checkpointed once per poll batch.
 
 ## Bunker posting
 

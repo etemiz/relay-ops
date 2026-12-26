@@ -2,10 +2,13 @@ import asyncio
 import importlib.util
 import json
 import os
+import shutil
 import struct
 import sys
+import tempfile
 import threading
 import time
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -25,6 +28,11 @@ def check(name, cond):
     print("PASS:", name)
 
 
+class FakeEnv:
+    def begin(self, write=False):
+        return nullcontext(None)
+
+
 class FakeDb:
     adj_npub = "npub"
     adj_ip24 = "ip24"
@@ -37,14 +45,15 @@ class FakeDb:
         self.adj = []
         self.reps = []
         self.logs = []
+        self.env = FakeEnv()
 
-    def log_score(self, row):
+    def log_score(self, row, txn=None):
         self.logs.append(row)
 
     def add_adj(self, db, key, **kw):
         self.adj.append((key, kw))
 
-    def bump_rep(self, db, key, delta):
+    def bump_rep(self, db, key, delta, txn=None):
         self.reps.append((key, delta))
 
 
@@ -150,8 +159,101 @@ def test_offer_normalizes_keys():
     check("offer lowercases event id", item["ev_id"] == "a" * 64)
 
 
+class CountingEnv:
+    def __init__(self, env):
+        self._env = env
+        self.writes = 0
+
+    def begin(self, *a, **kw):
+        if kw.get("write") or (a and a[0]):
+            self.writes += 1
+        return self._env.begin(*a, **kw)
+
+    def __getattr__(self, name):
+        return getattr(self._env, name)
+
+
+class WotStub:
+    def get(self, pk):
+        return 0.0
+
+
+class UnusedPoster:
+    async def post(self, *a, **k):
+        return False
+
+
+def test_single_transaction_writes_and_daily_decay():
+    d = load_discernd()
+    check("decay default is daily", d.DEF["decay_s"] == 86400.0)
+    tmp = tempfile.mkdtemp(prefix="relayops-discernd-txn-")
+    try:
+        cfg = dict(d.DEF)
+        cfg.update({
+            "db_path": os.path.join(tmp, "discern.mdb"),
+            "feed_path": os.path.join(tmp, "feed.mdb"),
+            "wot_path": os.path.join(tmp, "wot-db"),
+            "log_dir": os.path.join(tmp, "logs"),
+        })
+        os.makedirs(cfg["log_dir"], exist_ok=True)
+        db = d.Db(cfg["db_path"])
+        db.cap = cfg["credit_cap"]
+        db.ip24_cap = cfg["ip24_credit_cap"]
+        db.env = CountingEnv(db.env)
+        text = d.TextPipeline(cfg, db, WotStub(), None, "sys", UnusedPoster().post)
+        pk = "11" * 32
+        batch = [{"id": "a" * 64, "kind": 1, "content": "probe",
+                  "tags": [], "ip": "1.2.3.4"}]
+        text.finish(pk, batch, 1.0, "llm")
+        check("text finish uses one write transaction", db.env.writes == 1)
+        adj = db.get_adj(db.adj_npub, pk.encode())
+        check("text finish wrote adj row", adj is not None and adj[1] < 5.0)
+        check("text finish wrote text_state", pk in db.load_text_state())
+        with db.env._env.begin() as txn:
+            check("text finish wrote score_log",
+                  txn.stat(db.score_log)["entries"] == 1)
+
+        cfg["nsfw_post_1984"] = False
+        pipe = d.ImagePipeline(cfg, db, FakeLLM(
+            '{"score": 8, "classification": "nudity", "explanation": "x"}'), None)
+        pipe.download = lambda url: (b"img", "image/jpeg")
+        item = {"url": "http://example.com/a.jpg", "ev_id": "a" * 64,
+                "pk": "22" * 32, "ip": "5.6.7.8", "ts": 0}
+        db.env.writes = 0
+        asyncio.run(pipe.check(item))
+        check("image finding uses one write transaction", db.env.writes == 1)
+        check("image finding wrote adj row",
+              db.get_adj(db.adj_npub, ("22" * 32).encode()) is not None)
+
+        # A failure after some tables have been updated must roll them all
+        # back along with the watermark, so retry does not double-decay.
+        before = db.get_adj(db.adj_npub, pk.encode())
+        db.set_repfight(bytes.fromhex(pk), -1.0)
+        original_decay_rep = db.decay_rep
+        def fail_decay_rep(factor, txn):
+            raise RuntimeError("injected decay failure")
+        db.decay_rep = fail_decay_rep
+        try:
+            db.apply_decay(cfg, 1000, 4600)
+            raise AssertionError("injected failure did not propagate")
+        except RuntimeError:
+            pass
+        check("failed decay rolls back credit", db.get_adj(db.adj_npub, pk.encode()) == before)
+        check("failed decay rolls back repfight", db.repfight(bytes.fromhex(pk)) == -1.0)
+        check("failed decay leaves watermark unchanged", db.get_meta_u64(b"last_decay") == 0)
+        db.decay_rep = original_decay_rep
+        db.apply_decay(cfg, 1000, 4600)
+        check("successful decay advances watermark", db.get_meta_u64(b"last_decay") == 4600)
+        check("successful decay applies credit once",
+              db.get_adj(db.adj_npub, pk.encode())[2] == int(before[2] * cfg["credit_decay_hourly"]))
+        db.env._env.close()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     test_ssrf()
     test_image_score_clamp()
     test_offer_normalizes_keys()
+    test_single_transaction_writes_and_daily_decay()
     print("discernd fixes: ALL PASS")

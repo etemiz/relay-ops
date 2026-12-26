@@ -35,8 +35,9 @@ image   image URLs in kind-1 events: direct download (size caps), vision
 reports kind-1984 report events: rep_fight for the reported pubkey,
         weighted by the reporter's WoT (legacy discern-refactor
         formula: init ((tru*4)+1)^2-1, then -= reporter tru).
-decay   hourly: rep_fight and spent-credit decay so punishments fade
-        (reformed spammers get their limits back over time).
+decay   daily: rep_fight and spent-credit decay so punishments fade
+        (reformed spammers get their limits back over time). Factors are
+        compounded over the elapsed time since the previous sweep.
 log     every text finish + image finding also lands in the
         score_log sub-db (JSON: pk, mode, category, score, ema, cost,
         batch event ids) — the comp2-side decision record that joins
@@ -165,7 +166,9 @@ DEF = {
     # remote sign+post bunker (kind-1984 reports; NSEC lives there, not here)
     "bunker_url": "",
     "heartbeat_s": 30.0,
-    "decay_s": 3600.0,
+    # 2026-12-25: decay once a day (was hourly). decay_task compounds the
+    # hourly factors over the elapsed time since the previous sweep.
+    "decay_s": 86400.0,
     "score_log_days": 30,
     "poll_s": 0.5,
 }
@@ -202,7 +205,10 @@ class Db:
 
     def __init__(self, path):
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        self.env = lmdb.open(path, map_size=2**40, max_dbs=16)
+        # 2026-12-25: MDB_NOSYNC. discern.mdb is derived state and score/
+        # report rows are archived hourly; host-crash loss of the last
+        # seconds is acceptable and removes per-transaction fsync writes.
+        self.env = lmdb.open(path, map_size=2**40, max_dbs=16, sync=False)
         self.adj_npub = self.env.open_db(b"adj_npub")
         self.adj_ip24 = self.env.open_db(b"adj_ip24")
         self.rep_npub = self.env.open_db(b"rep_npub")
@@ -223,22 +229,26 @@ class Db:
     # [mult f32][score f32][credit u64][flags u32]
     ADJ = struct.Struct("<ffQI")
 
-    def get_adj(self, db, key):
-        with self.env.begin() as txn:
+    def get_adj(self, db, key, txn=None):
+        if txn is not None:
             raw = txn.get(key, db=db)
+        else:
+            with self.env.begin() as t:
+                raw = t.get(key, db=db)
         if raw is None or len(raw) != 20:
             return None
         return self.ADJ.unpack(raw)
 
-    def set_adj(self, db, key, mult, score, credit, flags):
-        self._mutate(db, key, self.ADJ.pack(mult, score, max(0, int(credit)), flags))
+    def set_adj(self, db, key, mult, score, credit, flags, txn=None):
+        self._mutate(db, key, self.ADJ.pack(mult, score, max(0, int(credit)), flags),
+                     txn=txn)
 
-    def force_flagged(self, pkhex):
-        cur = self.get_adj(self.adj_npub, pkhex.encode())
+    def force_flagged(self, pkhex, txn=None):
+        cur = self.get_adj(self.adj_npub, pkhex.encode(), txn=txn)
         return cur is not None and (cur[3] & 1) != 0
 
     def add_adj(self, db, key, credit=0, set_mult=None, set_score=None, force_shadow=None,
-                require_existing=False, fresh_score=None):
+                require_existing=False, fresh_score=None, txn=None):
         """Add credit (punishment) and/or set mult/score/flag atomically.
         force_shadow is tri-state: True sets bit0, False CLEARS it (a
         recovered sender un-shadows only after sustained good finishes),
@@ -250,7 +260,7 @@ class Db:
         to score 0.0 = confirmed-spam). fresh_score overrides that
         default when a caller must create a row for credit but has no
         text EMA to store (image findings: neutral, never 0.0)."""
-        cur = self.get_adj(db, key)
+        cur = self.get_adj(db, key, txn=txn)
         if cur is None:
             if require_existing:
                 return
@@ -275,69 +285,82 @@ class Db:
             flags &= ~1
         cap = self.ip24_cap if db is self.adj_ip24 else self.cap
         credit_now = min(cap, credit_now + credit)
-        self.set_adj(db, key, mult, score, credit_now, flags)
+        self.set_adj(db, key, mult, score, credit_now, flags, txn=txn)
 
     # long-term rep: [rep f32][ts u64]
     REP = struct.Struct("<fQ")
 
-    def bump_rep(self, db, key, delta):
+    def bump_rep(self, db, key, delta, txn=None):
         now = int(time.time())
-        with self.env.begin() as txn:
+        if txn is not None:
             raw = txn.get(key, db=db)
+        else:
+            with self.env.begin() as t:
+                raw = t.get(key, db=db)
         if raw is None:
             rep = max(-1.0, min(1.0, delta))
         else:
             rep, _ = self.REP.unpack(raw)
             rep = max(-1.0, min(1.0, rep + delta))
-        self._mutate(db, key, self.REP.pack(rep, now))
+        self._mutate(db, key, self.REP.pack(rep, now), txn=txn)
 
     # rep_fight: f32 by 32B pk
-    def repfight(self, pk32):
-        with self.env.begin() as txn:
+    def repfight(self, pk32, txn=None):
+        if txn is not None:
             raw = txn.get(pk32, db=self.rep_fight)
+        else:
+            with self.env.begin() as t:
+                raw = t.get(pk32, db=self.rep_fight)
         if raw is None or len(raw) != 4:
             return None
         return struct.unpack("<f", raw)[0]
 
-    def set_repfight(self, pk32, val):
-        self._mutate(self.rep_fight, pk32, struct.pack("<f", max(-5.0, min(5.0, val))))
+    def set_repfight(self, pk32, val, txn=None):
+        self._mutate(self.rep_fight, pk32,
+                     struct.pack("<f", max(-5.0, min(5.0, val))), txn=txn)
 
-    def decay_repfight(self, factor):
+    def decay_repfight(self, factor, txn):
         """Multiply all rep_fight scores by factor (0<factor<1)."""
         t0 = time.time()
         n = 0
-        with self.env.begin(db=self.rep_fight, write=True) as txn:
-            cur = txn.cursor()
-            for k, v in cur.iternext():
-                val = struct.unpack("<f", v)[0]
-                # decay only negative entries (fight bans fade; positives keep)
-                if val < 0:
-                    txn.put(k, struct.pack("<f", val * factor), overwrite=True)
-                n += 1
+        cur = txn.cursor(db=self.rep_fight)
+        for k, v in cur.iternext():
+            val = struct.unpack("<f", v)[0]
+            # decay only negative entries (fight bans fade; positives keep)
+            if val < 0:
+                txn.put(k, struct.pack("<f", val * factor), db=self.rep_fight, overwrite=True)
+            n += 1
         if n:
             log(f"rep_fight decay x{factor} over {n} entries ({time.time()-t0:.1f}s)")
 
-    def decay_adj_credit(self, factor):
+    def decay_adj_credit(self, factor, txn):
         """Multiply credit fields by factor in both adj tables."""
         for db in (self.adj_npub, self.adj_ip24):
-            with self.env.begin(db=db, write=True) as txn:
-                cur = txn.cursor()
-                for k, v in cur.iternext():
-                    if len(v) != 20:
-                        continue
-                    mult, score, credit, flags = self.ADJ.unpack(v)
-                    if credit > 0:
-                        txn.put(k, self.ADJ.pack(mult, score, int(credit * factor), flags), overwrite=True)
+            cur = txn.cursor(db=db)
+            for k, v in cur.iternext():
+                if len(v) != 20:
+                    continue
+                mult, score, credit, flags = self.ADJ.unpack(v)
+                if credit > 0:
+                    txn.put(k, self.ADJ.pack(mult, score, int(credit * factor), flags), db=db, overwrite=True)
 
-    def decay_rep(self, factor):
+    def decay_rep(self, factor, txn):
         for db in (self.rep_npub, self.rep_ip24):
-            with self.env.begin(db=db, write=True) as txn:
-                cur = txn.cursor()
-                for k, v in cur.iternext():
-                    if len(v) != 12:
-                        continue
-                    rep, ts = self.REP.unpack(v)
-                    txn.put(k, self.REP.pack(rep * factor, ts), overwrite=True)
+            cur = txn.cursor(db=db)
+            for k, v in cur.iternext():
+                if len(v) != 12:
+                    continue
+                rep, ts = self.REP.unpack(v)
+                txn.put(k, self.REP.pack(rep * factor, ts), db=db, overwrite=True)
+
+    def apply_decay(self, cfg, last_decay, now):
+        """Commit all decay tables and their time watermark together."""
+        hours = max(0.0, (now - last_decay) / 3600.0)
+        with self.env.begin(write=True) as txn:
+            self.decay_repfight(cfg["repfight_decay_hourly"] ** hours, txn)
+            self.decay_adj_credit(cfg["credit_decay_hourly"] ** hours, txn)
+            self.decay_rep(0.995 ** hours, txn)
+            self.set_meta(b"last_decay", struct.pack("<Q", int(now)), txn=txn)
 
     # text state: pk hex -> JSON {count, hard, good, ema}
     def load_text_state(self):
@@ -353,8 +376,9 @@ class Db:
                     out[k.decode()] = st
         return out
 
-    def save_text_state(self, pkhex, st):
-        self._mutate(self.text_state, pkhex.encode(), json.dumps(st).encode())
+    def save_text_state(self, pkhex, st, txn=None):
+        self._mutate(self.text_state, pkhex.encode(), json.dumps(st).encode(),
+                     txn=txn)
 
     def migrate_force_shadow(self, min_finishes):
         """One-time repair for flags set by the old single-sample rule.
@@ -440,18 +464,22 @@ class Db:
         return len(to_clear)
 
     # meta
-    def get_meta_u64(self, key):
-        with self.env.begin() as txn:
+    def get_meta_u64(self, key, txn=None):
+        if txn is not None:
             raw = txn.get(key, db=self.meta)
+        else:
+            with self.env.begin() as t:
+                raw = t.get(key, db=self.meta)
         if raw is None or len(raw) != 8:
             return 0
         return struct.unpack("<Q", raw)[0]
 
-    def set_meta(self, key, val: bytes):
-        self._mutate(self.meta, key, val)
+    def set_meta(self, key, val: bytes, txn=None):
+        self._mutate(self.meta, key, val, txn=txn)
 
-    def heartbeat(self, status):
-        self.set_meta(b"heartbeat", struct.pack("<QB", int(time.time()), status))
+    def heartbeat(self, status, txn=None):
+        self.set_meta(b"heartbeat", struct.pack("<QB", int(time.time()), status),
+                      txn=txn)
 
     def reader_check(self):
         # Clear dead reader slots in our own LMDB so a killed reader cannot
@@ -462,20 +490,20 @@ class Db:
     # post-hoc audits can join "which batch got which LLM score" with
     # warden's feed traces. Key = BE (ts, ctr) so iteration is time
     # ordered; pruned after score_log_days in the decay task.
-    def log_score(self, row):
+    def log_score(self, row, txn=None):
         self._sl_ctr += 1
         key = struct.pack(">QQ", int(time.time()), self._sl_ctr)
-        self._mutate(self.score_log, key, json.dumps(row).encode())
+        self._mutate(self.score_log, key, json.dumps(row).encode(), txn=txn)
 
     # report ledger: every incoming kind-1984 is recorded RAW before
     # the rep_fight collapse (who reported what, tag type, whether the
     # e-tag resolved) — the collapse to a float discards all of it.
     # Key = BE (ts, ctr) like score_log; low volume, never pruned (the
     # archiver holds the durable copy).
-    def log_report(self, row):
+    def log_report(self, row, txn=None):
         self._rl_ctr += 1
         key = struct.pack(">QQ", int(time.time()), self._rl_ctr)
-        self._mutate(self.reports, key, json.dumps(row).encode())
+        self._mutate(self.reports, key, json.dumps(row).encode(), txn=txn)
 
     def prune_score_log(self, max_age_s):
         cutoff = int(time.time()) - max_age_s
@@ -495,9 +523,12 @@ class Db:
         if n:
             log(f"score_log pruned {n} rows (<{cutoff})")
 
-    def _mutate(self, db, key, val):
-        with self.env.begin(write=True) as txn:
+    def _mutate(self, db, key, val, txn=None):
+        if txn is not None:
             txn.put(key, val, db=db)
+            return
+        with self.env.begin(write=True) as t:
+            t.put(key, val, db=db)
 
     cap = DEF["credit_cap"]
     ip24_cap = DEF["ip24_credit_cap"]
@@ -801,7 +832,8 @@ class TextPipeline:
     def finish(self, pk, batch, score, mode, category="", why=""):
         st = self.state.setdefault(pk, {"count": 0, "hard": 0, "good": 0, "ema": 0.0})
         alpha = self.cfg["ema_alpha"]
-        if category != "soft":
+        soft = category == "soft"
+        if not soft:
             # only confirmed signals (LLM score, hard-bad tag) write the
             # EMA — deterministic guesses must never poison it
             st["ema"] = alpha * score + (1 - alpha) * st["ema"]
@@ -814,48 +846,58 @@ class TextPipeline:
                 st["good"] = 0
         st["count"] += 1
         self.last_proc[pk] = time.time()
-        self.db.save_text_state(pk, st)
 
         cost = (10 - score) * len(batch)
         ip = batch[0].get("ip") if batch else ""
-        self.db.log_score({
-            "pk": pk, "mode": mode, "cat": category, "score": score,
-            "ema": round(st["ema"], 3), "cost": int(cost), "n": len(batch),
-            "why": why, "ip": ip,
-            "ids": [e.get("id", "") for e in batch[:20]],
-        })
-        if category == "soft":
-            # deterministic shortcut (flood/buffer-overflow/links): the
-            # sender's own budget only, and only if a row already exists
-            # (never create a score-0.0 row the barzakh gate would read
-            # as confirmed spam); no force-shadow, no IP/24 splash, no rep
-            self.db.add_adj(self.db.adj_npub, pk.encode(), credit=cost, require_existing=True)
-            log(f"text pk={pk[:8]}.. soft mode={mode} batch={len(batch)} cost={cost} why={why}")
-            return
+        ipkey = ip24_key(ip) if ip else None
+        mult = None
+        force = None
+        if not soft:
+            mult = self.ema_to_mult(st["ema"])
+            hard = st.get("hard", 0)
+            if (hard >= self.cfg["force_shadow_min_finishes"]
+                    and st["ema"] <= self.cfg["force_shadow_ema"]):
+                force = True
+            elif (st.get("good", 0) >= self.cfg["force_clear_min_goods"]
+                  and st["ema"] >= self.cfg["adj_good_score"]):
+                force = False
 
-        mult = self.ema_to_mult(st["ema"])
-        hard = st.get("hard", 0)
-        if (hard >= self.cfg["force_shadow_min_finishes"]
-                and st["ema"] <= self.cfg["force_shadow_ema"]):
-            force = True
-        elif (st.get("good", 0) >= self.cfg["force_clear_min_goods"]
-              and st["ema"] >= self.cfg["adj_good_score"]):
-            force = False
+        # All mutations for this finish commit in one LMDB write txn.
+        with self.db.env.begin(write=True) as txn:
+            self.db.save_text_state(pk, st, txn=txn)
+            self.db.log_score({
+                "pk": pk, "mode": mode, "cat": category, "score": score,
+                "ema": round(st["ema"], 3), "cost": int(cost), "n": len(batch),
+                "why": why, "ip": ip,
+                "ids": [e.get("id", "") for e in batch[:20]],
+            }, txn=txn)
+            if soft:
+                # deterministic shortcut (flood/buffer-overflow/links): the
+                # sender's own budget only, and only if a row already exists
+                # (never create a score-0.0 row the barzakh gate would read
+                # as confirmed spam); no force-shadow, no IP/24 splash, no rep
+                self.db.add_adj(self.db.adj_npub, pk.encode(), credit=cost,
+                                require_existing=True, txn=txn)
+            else:
+                self.db.add_adj(self.db.adj_npub, pk.encode(),
+                                credit=cost if score < 5 else 0,
+                                set_mult=mult, set_score=st["ema"],
+                                force_shadow=force, txn=txn)
+                # punish the IP/24 too (shared exits, bot farms) — capped
+                if ipkey is not None and score < 5:
+                    self.db.add_adj(self.db.adj_ip24, ipkey, credit=cost, txn=txn)
+                # long-term rep
+                self.db.bump_rep(self.db.rep_npub, pk.encode(),
+                                 (score - 5) / 50.0, txn=txn)
+                if ipkey is not None:
+                    self.db.bump_rep(self.db.rep_ip24, ipkey,
+                                     (score - 5) / 100.0, txn=txn)
+
+        if soft:
+            log(f"text pk={pk[:8]}.. soft mode={mode} batch={len(batch)} cost={cost} why={why}")
         else:
-            force = None
-        self.db.add_adj(self.db.adj_npub, pk.encode(), credit=cost if score < 5 else 0,
-                        set_mult=mult, set_score=st["ema"], force_shadow=force)
-        # punish the IP/24 too (shared exits, bot farms) — capped
-        if batch and batch[0].get("ip"):
-            key = ip24_key(batch[0]["ip"])
-            if score < 5:
-                self.db.add_adj(self.db.adj_ip24, key, credit=cost)
-        # long-term rep
-        self.db.bump_rep(self.db.rep_npub, pk.encode(), (score - 5) / 50.0)
-        if batch and batch[0].get("ip"):
-            self.db.bump_rep(self.db.rep_ip24, ip24_key(batch[0]["ip"]), (score - 5) / 100.0)
-        log(f"text pk={pk[:8]}.. score={score} ema={st['ema']:.2f} batch={len(batch)} "
-            f"mode={mode} cost={cost} mult={mult:.2f}")
+            log(f"text pk={pk[:8]}.. score={score} ema={st['ema']:.2f} batch={len(batch)} "
+                f"mode={mode} cost={cost} mult={mult:.2f}")
 
     def ema_to_mult(self, ema):
         lo, hi = self.cfg["adj_bad_score"], self.cfg["adj_good_score"]
@@ -1026,17 +1068,21 @@ class ImagePipeline:
         # punishment: legacy nsfw formula score * (tag_count+1) * multiplier
         tag_count = 0
         cost = int(score * (tag_count + 1) * self.cfg["nsfw_multiplier"])
-        self.db.log_score({
-            "pk": pk, "mode": "image", "cat": classification, "score": score,
-            "cost": cost, "url": url[:200], "ip": ip,
-            "ids": [item.get("ev_id", "")],
-        })
-        self.db.add_adj(self.db.adj_npub, pk.encode(), credit=cost, fresh_score=5.0)
-        if ip:
-            self.db.add_adj(self.db.adj_ip24, ip24_key(ip), credit=cost)
-        self.db.bump_rep(self.db.rep_npub, pk.encode(), -0.2)
-        if ip:
-            self.db.bump_rep(self.db.rep_ip24, ip24_key(ip), -0.2)
+        ipkey = ip24_key(ip) if ip else None
+        # One transaction for the finding's log row, adj rows and reps.
+        with self.db.env.begin(write=True) as txn:
+            self.db.log_score({
+                "pk": pk, "mode": "image", "cat": classification, "score": score,
+                "cost": cost, "url": url[:200], "ip": ip,
+                "ids": [item.get("ev_id", "")],
+            }, txn=txn)
+            self.db.add_adj(self.db.adj_npub, pk.encode(), credit=cost,
+                            fresh_score=5.0, txn=txn)
+            if ipkey is not None:
+                self.db.add_adj(self.db.adj_ip24, ipkey, credit=cost, txn=txn)
+            self.db.bump_rep(self.db.rep_npub, pk.encode(), -0.2, txn=txn)
+            if ipkey is not None:
+                self.db.bump_rep(self.db.rep_ip24, ipkey, -0.2, txn=txn)
         log(f"NSFW pk={pk[:8]}.. score={score} class={classification} cost={cost} url={url[:80]}")
         # kind-1984 report (only when the bunker is configured)
         if self.cfg["nsfw_post_1984"] and self.posting:
@@ -1286,9 +1332,21 @@ async def main():
     ev_pubk = {}  # event id -> pubkey, bounded
     state = {"processed_1984": 0}
 
+    def remember_pubkey(eid, pk):
+        if eid and pk:
+            ev_pubk[eid] = pk
+            if len(ev_pubk) > 100000:
+                # drop oldest (dict preserves insertion order)
+                for k in list(ev_pubk.keys())[:20000]:
+                    del ev_pubk[k]
+
     def handle_row(row):
         raw_ev = row.get("event")
         if not isinstance(raw_ev, dict):
+            # warden omits raw event on rows discernd does not consume;
+            # still keep id->pubkey for kind-1984 e-tag resolution.
+            remember_pubkey(str(row.get("id") or "").lower(),
+                            str(row.get("pubkey") or "").lower())
             return
         ev = dict(raw_ev)
         eid = str(ev.get("id") or "").lower()
@@ -1299,12 +1357,7 @@ async def main():
         ev["content"] = content if isinstance(content, str) else ""
         tags = ev.get("tags")
         ev["tags"] = tags if isinstance(tags, list) else []
-        if eid and pk:
-            ev_pubk[eid] = pk
-            if len(ev_pubk) > 100000:
-                # drop oldest (dict preserves insertion order)
-                for k in list(ev_pubk.keys())[:20000]:
-                    del ev_pubk[k]
+        remember_pubkey(eid, pk)
         verdict, reason = row.get("verdict", ""), row.get("reason", "")
 
         # kind-1984 reports: rep_fight
@@ -1363,17 +1416,34 @@ async def main():
             except Exception as e:
                 log(f"reader_check discern error: {e}")
 
-    # decay task (hourly): rep_fight + credit + long-term reps fade
+    # decay task (daily): rep_fight + credit + long-term reps fade
     async def decay_task():
+        # Persist the schedule in meta so restarts do not reset/starve decay.
+        try:
+            stored = db.get_meta_u64(b"last_decay")
+            if stored:
+                last_decay = stored
+            else:
+                last_decay = int(time.time())
+                db.set_meta(b"last_decay", struct.pack("<Q", last_decay))
+        except Exception as e:
+            last_decay = int(time.time())
+            log(f"decay schedule init failed: {e}")
         while not stop.is_set():
-            await asyncio.sleep(cfg["decay_s"])
+            wait = last_decay + cfg["decay_s"] - time.time()
+            if wait > 0:
+                await asyncio.sleep(wait)
             try:
-                db.decay_repfight(cfg["repfight_decay_hourly"])
-                db.decay_adj_credit(cfg["credit_decay_hourly"])
-                db.decay_rep(0.995)
+                now = time.time()
+                # Decay and the watermark must commit together, so a failed
+                # tick cannot apply the same elapsed time twice on retry.
+                db.apply_decay(cfg, last_decay, now)
+                last_decay = int(now)
                 db.prune_score_log(int(cfg["score_log_days"] * 86400))
             except Exception as e:
                 log(f"decay error: {e}")
+                # Avoid a tight retry loop on repeated failure.
+                await asyncio.sleep(60.0)
 
     # poll task: LMDB read happens in the worker thread; all pipeline
     # state and DB mutations happen here on the event loop.
@@ -1385,6 +1455,7 @@ async def main():
             except Exception as e:
                 log(f"WARN: feed read error: {e}")
                 rows = []
+            last_seq = None
             for seq, row in rows:
                 try:
                     if row is not None:
@@ -1392,10 +1463,14 @@ async def main():
                 except Exception as e:
                     log(f"WARN: feed row seq={seq} skipped: {type(e).__name__}: {e}")
                 finally:
-                    try:
-                        tailer.commit_cursor(seq)
-                    except Exception as e:
-                        log(f"WARN: feed cursor commit failed: {e}")
+                    last_seq = seq
+            # 2026-12-25: checkpoint the cursor once per poll batch instead
+            # of after every row (was hundreds of tiny LMDB commits/sec).
+            if last_seq is not None:
+                try:
+                    tailer.commit_cursor(last_seq)
+                except Exception as e:
+                    log(f"WARN: feed cursor commit failed: {e}")
             n = len(rows)
             if n == 0 and not tailer.ready() and time.time() - last_warn > 300:
                 last_warn = time.time()
@@ -1463,26 +1538,29 @@ def handle_report(cfg, db, wot, ev, ev_pubk):
         "tags": ev.get("tags") or [],
     }
     if not reported or len(reported) != 64:
-        db.log_report(ledger)
+        with db.env.begin(write=True) as txn:
+            db.log_report(ledger, txn=txn)
         return
     try:
         bytes.fromhex(reported)
         int(reporter, 16)
     except ValueError:
         ledger["resolved"] = False
-        db.log_report(ledger)
+        with db.env.begin(write=True) as txn:
+            db.log_report(ledger, txn=txn)
         return
     pk32 = bytes.fromhex(reported)
-    cur = db.repfight(pk32)
-    if cur is None:
-        tru_reported = wot.get(reported)
-        cur = ((tru_reported * 4.0) + 1.0) ** 2 - 1.0
-    new = cur - tru_rep
-    ledger["target_tru"] = wot.get(reported)
-    ledger["repfight_cur"] = round(cur, 6)
-    ledger["repfight_new"] = round(new, 6)
-    db.log_report(ledger)
-    db.set_repfight(pk32, new)
+    with db.env.begin(write=True) as txn:
+        cur = db.repfight(pk32, txn=txn)
+        if cur is None:
+            tru_reported = wot.get(reported)
+            cur = ((tru_reported * 4.0) + 1.0) ** 2 - 1.0
+        new = cur - tru_rep
+        ledger["target_tru"] = wot.get(reported)
+        ledger["repfight_cur"] = round(cur, 6)
+        ledger["repfight_new"] = round(new, 6)
+        db.log_report(ledger, txn=txn)
+        db.set_repfight(pk32, new, txn=txn)
     log(f"rep_fight {reported[:8]}.. {cur:.3f} -> {new:.3f} (reporter tru {tru_rep:.3f})")
 
 

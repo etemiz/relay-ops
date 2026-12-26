@@ -68,7 +68,10 @@ nsfw_relay = "wss://nostr.mom"
 bunker_url = ""
 
 heartbeat_s = 30.0
-decay_s = 3600.0
+# decay runs once a day; decay_task compounds the hourly factors by
+# elapsed time since the previous sweep. New credit is also decayed for
+# that entire interval, even when it was added shortly before the sweep.
+decay_s = 86400.0
 # decision log retention (score_log sub-db: every text finish + image
 # finding, joined with warden's feed traces for calibration audits)
 score_log_days = 30
