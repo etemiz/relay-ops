@@ -92,8 +92,8 @@ def main():
                     help="seconds to wait after raising the write floor")
     ap.add_argument("--delete-older-than", type=int, default=0,
                     help="delete recent events below this timestamp (default oldT)")
-    ap.add_argument("--delete-since", type=int, default=0,
-                    help="lower bound for batched deletion (default: delete cursor or oldT)")
+    ap.add_argument("--delete-since", type=int, default=None,
+                    help="lower bound for batched deletion (default: cursor; without one, delete all older events)")
     ap.add_argument("--delete-cursor", default="",
                     help="delete progress cursor file (default: <boundary>.delete-cursor)")
     ap.add_argument("--delete-chunk-seconds", type=int, default=3600,
@@ -111,14 +111,23 @@ def main():
     if oldWrite != oldT:
         print(f"warning: write floor {oldWrite} differs from read boundary {oldT}", file=sys.stderr)
     deleteBelow = args.delete_older_than or oldT
+    if deleteBelow > oldT:
+        print("delete-older-than exceeds the previous read boundary", file=sys.stderr)
+        return 1
     cursorPath = args.delete_cursor or (args.boundary + ".delete-cursor")
     deleteSince = args.delete_since
-    if not deleteSince:
+    if deleteSince is None:
         try:
             with open(cursorPath, "r", encoding="utf-8") as f:
                 deleteSince = int(f.read().strip())
-        except (FileNotFoundError, ValueError):
-            deleteSince = oldT
+        except FileNotFoundError:
+            pass
+        except ValueError:
+            print(f"invalid delete cursor: {cursorPath}", file=sys.stderr)
+            return 1
+    if deleteSince is not None and deleteSince < 0:
+        print("delete cursor and delete-since must be non-negative", file=sys.stderr)
+        return 1
 
     print(json.dumps({
         "recent": args.recent_dir, "hist": args.hist_dir,
@@ -170,8 +179,8 @@ def main():
     # boundary flip, so it cannot hide visible events. Large windows are split
     # into time chunks so the relay writer is not blocked for minutes by one
     # huge delete transaction.
-    if deleteBelow > deleteSince:
-        if args.delete_chunk_seconds > 0:
+    if deleteSince is None or deleteBelow > deleteSince:
+        if deleteSince is not None and args.delete_chunk_seconds > 0:
             start = deleteSince
             while start < deleteBelow:
                 end = min(start + args.delete_chunk_seconds, deleteBelow)
@@ -188,7 +197,13 @@ def main():
                 if start < deleteBelow and args.delete_sleep > 0:
                     time.sleep(args.delete_sleep)
         else:
-            flt = json.dumps({"until": int(deleteBelow) - 1}, separators=(",", ":"))
+            # With no cursor there is no known lower bound. Preserve the
+            # original cleanup semantics rather than silently skipping all
+            # existing events below the previous boundary.
+            bounds = {"until": int(deleteBelow) - 1}
+            if deleteSince is not None:
+                bounds["since"] = int(deleteSince)
+            flt = json.dumps(bounds, separators=(",", ":"))
             p = run(strfry_cmd(args, args.recent_config, "delete", "--filter", flt),
                     args.recent_dir)
             if p.returncode != 0:
@@ -196,7 +211,8 @@ def main():
                       + p.stderr.decode("utf-8", "replace")[-2000:], file=sys.stderr)
                 return 1
             write_cursor(cursorPath, deleteBelow)
-        print(f"deleted recent events [{deleteSince},{deleteBelow})")
+        print(f"deleted recent events below {deleteBelow}" if deleteSince is None else
+              f"deleted recent events [{deleteSince},{deleteBelow})")
     else:
         print("no recent events to delete")
     return 0

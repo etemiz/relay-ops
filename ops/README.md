@@ -43,6 +43,10 @@ two-shard mux deployment. Ordering is crash-safe:
 5. delete recent events below the previous boundary (one-run grace)
 
 Re-running is safe: import and deletion are idempotent.
+Deletion uses a cursor for bounded time chunks. On the first run without a
+cursor or `--delete-since`, it deletes all events below the previous boundary
+in one transaction; provide `--delete-since` when a known lower bound should be
+processed in chunks. The deletion cutoff cannot exceed the previous boundary.
 
 ## split-lab/
 
