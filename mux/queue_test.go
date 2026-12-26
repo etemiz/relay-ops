@@ -21,7 +21,7 @@ func TestDeletionQueueTombstones(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer q.Close()
-	if err := q.Append(testAuthor, []string{testID}, []addrTarget{{Kind: 30023, Pubkey: testAuthor, D: "slug"}}); err != nil {
+	if err := q.Append(testAuthor, []string{testID}, []addrTarget{{Kind: 30023, Pubkey: testAuthor, D: "slug", Until: 100}}); err != nil {
 		t.Fatal(err)
 	}
 	if !q.Tombstoned(&eventMeta{ID: testID, Kind: 1, Pubkey: testAuthor}) {
@@ -75,7 +75,7 @@ func TestDeletionFromEventValidatesTargets(t *testing.T) {
 	for i := 0; i < maxDeletionIDs+10; i++ {
 		tags = append(tags, []string{"e", strings.Repeat("d", 64)})
 	}
-	ids, addrs := deletionFromEvent(&eventMeta{Kind: 5, Pubkey: own, Tags: tags})
+	ids, addrs := deletionFromEvent(&eventMeta{Kind: 5, Pubkey: own, CreatedAt: 100, Tags: tags})
 	if len(ids) != maxDeletionIDs {
 		t.Fatalf("ids=%d, want cap %d", len(ids), maxDeletionIDs)
 	}
@@ -91,8 +91,8 @@ func TestDeleteFiltersRestrictAuthor(t *testing.T) {
 	own := strings.Repeat("a", 64)
 	other := strings.Repeat("b", 64)
 	addrs := map[string]addrTarget{
-		addrKey(30023, own, "slug"):    {Kind: 30023, Pubkey: own, D: "slug"},
-		addrKey(30023, other, "other"): {Kind: 30023, Pubkey: other, D: "other"},
+		addrKey(30023, own, "slug"):    {Kind: 30023, Pubkey: own, D: "slug", Until: 100},
+		addrKey(30023, other, "other"): {Kind: 30023, Pubkey: other, D: "other", Until: 100},
 	}
 	filters := deleteFilters(own, []string{"id1", "id1", "id2"}, addrs)
 	if len(filters) != 2 {
@@ -138,7 +138,7 @@ func TestDeletionQueueCompact(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 20; i++ {
-		if err := q.Append(testAuthor, []string{testID}, []addrTarget{{Kind: 30023, Pubkey: testAuthor, D: "slug"}}); err != nil {
+		if err := q.Append(testAuthor, []string{testID}, []addrTarget{{Kind: 30023, Pubkey: testAuthor, D: "slug", Until: 100}}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -230,5 +230,169 @@ func TestDeletionQueueAppendAfterRename(t *testing.T) {
 	}
 	if !strings.Contains(string(data), testID) || !strings.Contains(string(data), testID2) {
 		t.Fatalf("append did not follow renamed queue inode: %s", data)
+	}
+}
+
+func TestDeletionIDsKeepEachAuthor(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "deletions")
+	q, err := openDeletionQueue(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := strings.Repeat("b", 64)
+	if err := q.Append(testAuthor, []string{testID}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Append(other, []string{testID}, nil); err != nil {
+		t.Fatal(err)
+	}
+	q.Close()
+	q, err = openDeletionQueue(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	if !q.Tombstoned(&eventMeta{ID: testID, Pubkey: testAuthor}) {
+		t.Fatal("later deletion by a different author erased the original tombstone")
+	}
+}
+
+func TestAddressDeletionCutoffsAndCompaction(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "deletions")
+	q, err := openDeletionQueue(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, until := range []int64{100, 80} {
+		if err := q.Append(testAuthor, nil, []addrTarget{{Kind: 30023, Pubkey: testAuthor, D: "slug", Until: until}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := &eventMeta{ID: testID, Kind: 30023, Pubkey: testAuthor, CreatedAt: 100, Tags: [][]string{{"d", "slug"}}}
+	newer := *old
+	newer.CreatedAt = 101
+	if !q.Tombstoned(old) || q.Tombstoned(&newer) {
+		t.Fatal("address tombstone must cover only events through the newest deletion timestamp")
+	}
+	q.Close()
+	entries, err := readDeletionEntries(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compacted := compactDeletionEntries(entries)
+	if len(compacted) != 1 || len(compacted[0].Addrs) != 1 || compacted[0].Addrs[0].Until != 100 {
+		t.Fatalf("compaction lost latest cutoff: %+v", compacted)
+	}
+	filters := deleteFilters(testAuthor, nil, map[string]addrTarget{"slug": compacted[0].Addrs[0]})
+	var filter map[string]any
+	if len(filters) != 1 || json.Unmarshal(filters[0], &filter) != nil || filter["until"] != float64(100) {
+		t.Fatalf("delete filter must include cutoff: %s", filters)
+	}
+}
+
+func TestAddressDeletionRejectsUnsafeTargets(t *testing.T) {
+	tags := [][]string{{"a", "1:" + testAuthor + ":"}, {"a", "10000:" + testAuthor + ":not-empty"},
+		{"a", "30023:" + testAuthor + ":slug"}}
+	_, addrs := deletionFromEvent(&eventMeta{Kind: 5, Pubkey: testAuthor, CreatedAt: 100, Tags: tags})
+	if len(addrs) != 1 || addrs[0].Until != 100 {
+		t.Fatalf("unsafe address targets were accepted: %+v", addrs)
+	}
+	filters := deleteFilters(testAuthor, nil, map[string]addrTarget{
+		"legacy": {Kind: 30023, Pubkey: testAuthor, D: "legacy"},
+		"normal": {Kind: 1, Pubkey: testAuthor, Until: 100},
+	})
+	if len(filters) != 0 {
+		t.Fatalf("unsafe or undated address filter generated: %s", filters)
+	}
+}
+
+func TestJanitorDryRunDoesNotAcknowledgeOrCompact(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "deletions")
+	q, err := openDeletionQueue(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Append(testAuthor, []string{testID}, nil); err != nil {
+		t.Fatal(err)
+	}
+	q.Close()
+	before, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ack := p + ".ack"
+	if err := janitorOnce(config{queuePath: p, queueCompact: 1, janitorDryRun: true, histDir: dir, strfryBin: "strfry"}, ack); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := os.ReadFile(p)
+	if string(after) != string(before) {
+		t.Fatal("dry run changed queue")
+	}
+	if _, err := os.Stat(ack); !os.IsNotExist(err) {
+		t.Fatalf("dry run wrote acknowledgement: %v", err)
+	}
+}
+
+func TestJanitorDoesNotAcknowledgeUnterminatedLine(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "deletions")
+	entry, _ := json.Marshal(deletionEntry{Author: testAuthor, IDs: []string{testID}})
+	if err := os.WriteFile(p, entry, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ack := p + ".ack"
+	if err := janitorOnce(config{queuePath: p}, ack); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(ack); !os.IsNotExist(err) {
+		t.Fatalf("unterminated JSON line was acknowledged: %v", err)
+	}
+	q, err := openDeletionQueue(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	if q.Tombstoned(&eventMeta{ID: testID, Pubkey: testAuthor}) {
+		t.Fatal("unterminated JSON line was replayed")
+	}
+	if err := q.Append(testAuthor, []string{testID2}, nil); err == nil {
+		t.Fatal("append should fail rather than join onto the unfinished line")
+	}
+}
+
+func TestJanitorReplaysAfterCompactionInterrupted(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "deletions")
+	q, err := openDeletionQueue(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate the checkpoint reset, replacement with a compacted queue,
+	// and another append after a crash before the final checkpoint.
+	if err := q.Append(testAuthor, []string{testID}, nil); err != nil {
+		t.Fatal(err)
+	}
+	ack := p + ".ack"
+	if err := writeAck(ack, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Append(testAuthor, []string{testID2}, nil); err != nil {
+		t.Fatal(err)
+	}
+	q.Close()
+	if err := os.WriteFile(filepath.Join(dir, "strfry.conf"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(dir, "strfry")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := janitorOnce(config{queuePath: p, histDir: dir, strfryBin: bin}, ack); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := os.Stat(p)
+	got, err := readAck(ack)
+	if err != nil || got != st.Size() {
+		t.Fatalf("janitor did not replay and acknowledge queue: ack=%d size=%d err=%v", got, st.Size(), err)
 	}
 }

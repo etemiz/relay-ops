@@ -1197,11 +1197,12 @@ func (s *clientSession) handleUpstreamOK(side string, arr []json.RawMessage) {
 	}
 	s.mu.Lock()
 	pw := s.pendingWrit[id]
+	var queueErr error
 	if pw != nil && ok && s.m.cfg.histURL != "" {
-		if err := s.m.queue.Append(pw.author, pw.ids, pw.addrs); err == nil {
+		if queueErr = s.m.queue.Append(pw.author, pw.ids, pw.addrs); queueErr == nil {
 			s.m.metrics.k5Queued.Add(1)
 		} else {
-			logQueueError("append", err)
+			logQueueError("append", queueErr)
 		}
 	}
 	if pw != nil {
@@ -1210,6 +1211,10 @@ func (s *clientSession) handleUpstreamOK(side string, arr []json.RawMessage) {
 	s.mu.Unlock()
 	if pw != nil && ok && s.m.cfg.histURL != "" {
 		go s.bestEffortHist(pw.raw)
+	}
+	if queueErr != nil {
+		s.sendOK(id, false, "error: deletion queue unavailable, retry later")
+		return
 	}
 	s.sendClient(raw)
 }

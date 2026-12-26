@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -59,12 +60,17 @@ func janitorOnce(c config, ackPath string) error {
 	size := st.Size()
 	if offset > size {
 		offset = size
-		if err := writeAck(ackPath, offset); err != nil {
-			return err
+		if !c.janitorDryRun {
+			if err := writeAck(ackPath, offset); err != nil {
+				return err
+			}
 		}
 	}
 	if size <= offset {
-		return maybeCompactQueue(c, ackPath, offset)
+		if !c.janitorDryRun {
+			return maybeCompactQueue(c, ackPath, offset)
+		}
+		return nil
 	}
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
 		return err
@@ -72,8 +78,9 @@ func janitorOnce(c config, ackPath string) error {
 
 	var entries []deletionEntry
 	var newOffset = offset
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(io.LimitReader(f, size-offset))
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	sc.Split(completeQueueLines)
 	for sc.Scan() {
 		line := sc.Bytes()
 		var e deletionEntry
@@ -88,7 +95,10 @@ func janitorOnce(c config, ackPath string) error {
 		return err
 	}
 	if len(entries) == 0 {
-		return maybeCompactQueue(c, ackPath, offset)
+		if !c.janitorDryRun {
+			return maybeCompactQueue(c, ackPath, offset)
+		}
+		return nil
 	}
 
 	byAuthor := make(map[string]*deleteBatch)
@@ -114,12 +124,15 @@ func janitorOnce(c config, ackPath string) error {
 			b.ids = append(b.ids, strings.ToLower(id))
 		}
 		for _, a := range e.Addrs {
-			if !strings.EqualFold(a.Pubkey, author) {
+			if !strings.EqualFold(a.Pubkey, author) || !validAddressKind(a.Kind) || a.Until <= 0 || (a.Kind < 30000 && a.D != "") {
 				skipped++
 				continue
 			}
 			a.Pubkey = author
-			b.addrs[addrKey(a.Kind, author, a.D)] = a
+			key := addrKey(a.Kind, author, a.D)
+			if previous, ok := b.addrs[key]; !ok || a.Until > previous.Until {
+				b.addrs[key] = a
+			}
 		}
 	}
 	if skipped > 0 {
@@ -134,11 +147,23 @@ func janitorOnce(c config, ackPath string) error {
 		ids += len(b.ids)
 		addrs += len(b.addrs)
 	}
+	if c.janitorDryRun {
+		log.Printf("janitor dry-run: planned %d entries, ids=%d addrs=%d", len(entries), ids, addrs)
+		return nil
+	}
 	if err := writeAck(ackPath, newOffset); err != nil {
 		return err
 	}
 	log.Printf("janitor: applied %d entries, ids=%d addrs=%d offset=%d", len(entries), ids, addrs, newOffset)
 	return maybeCompactQueue(c, ackPath, newOffset)
+}
+
+// Never acknowledge an unterminated line, even if its JSON happens to parse.
+func completeQueueLines(data []byte, atEOF bool) (int, []byte, error) {
+	if i := bytes.IndexByte(data, '\n'); i >= 0 {
+		return i + 1, data[:i], nil
+	}
+	return 0, nil, nil
 }
 
 func maybeCompactQueue(c config, ackPath string, offset int64) error {
@@ -175,6 +200,13 @@ func maybeCompactQueue(c config, ackPath string, offset int64) error {
 	size := st.Size()
 	if size <= c.queueCompact || offset != size {
 		return nil
+	}
+	complete, err := queueHasCompleteTail(c.queuePath, size)
+	if err != nil {
+		return err
+	}
+	if !complete {
+		return fmt.Errorf("deletion queue has an unterminated final line; refusing compaction")
 	}
 	entries, err := readDeletionEntries(c.queuePath)
 	if err != nil {
@@ -220,6 +252,12 @@ func maybeCompactQueue(c config, ackPath string, offset int64) error {
 	if err := os.Chmod(tmpName, 0o644); err != nil {
 		return err
 	}
+	// Reset the checkpoint before replacing the queue. If the process or
+	// host crashes at either side of the rename, replaying already-applied
+	// deletes is safe; retaining an old byte offset in the new file is not.
+	if err := writeAck(ackPath, 0); err != nil {
+		return err
+	}
 	if err := os.Rename(tmpName, c.queuePath); err != nil {
 		return err
 	}
@@ -228,10 +266,8 @@ func maybeCompactQueue(c config, ackPath string, offset int64) error {
 		_ = d.Sync()
 		_ = d.Close()
 	}
-	// Ack only after the renamed queue is in place. If we crash before
-	// this point, the old (larger) ack is clamped to the new file size on
-	// the next run; the opposite order could leave an ack pointing into
-	// the middle of a line in the old file and wedge the queue forever.
+	// The compacted entries were already applied. If this fails, the zero
+	// checkpoint causes a safe, idempotent replay on the next run.
 	if err := writeAck(ackPath, newSize); err != nil {
 		return err
 	}
@@ -290,7 +326,10 @@ func compactDeletionEntries(entries []deletionEntry) []deletionEntry {
 				m = make(map[string]addrTarget)
 				addrs[author] = m
 			}
-			m[addrKey(a.Kind, author, a.D)] = a
+			key := addrKey(a.Kind, author, a.D)
+			if previous, ok := m[key]; !ok || a.Until > previous.Until {
+				m[key] = a
+			}
 		}
 	}
 	seen := make(map[string]struct{}, len(ids)+len(addrs))
@@ -375,10 +414,10 @@ func deleteFilters(author string, ids []string, addrs map[string]addrTarget) []j
 		}
 	}
 	for _, a := range addrs {
-		if a.Pubkey != author {
+		if a.Pubkey != author || !validAddressKind(a.Kind) || a.Until <= 0 || (a.Kind < 30000 && a.D != "") {
 			continue
 		}
-		f := map[string]any{"kinds": []int{a.Kind}, "authors": []string{author}}
+		f := map[string]any{"kinds": []int{a.Kind}, "authors": []string{author}, "until": a.Until}
 		if a.Kind >= 30000 && a.Kind < 40000 {
 			f["#d"] = []string{a.D}
 		}
@@ -441,9 +480,35 @@ func readAck(path string) (int64, error) {
 }
 
 func writeAck(path string, n int64) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(strconv.FormatInt(n, 10)+"\n"), 0o644); err != nil {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, ".mux-ack-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if err := f.Chmod(0o644); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := f.WriteString(strconv.FormatInt(n, 10) + "\n"); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }

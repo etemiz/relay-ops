@@ -42,7 +42,13 @@ If `--hist` is empty, the mux runs recent-only. Main flags:
   session.
 - **Deletions**: kind-5 events are recorded as tombstones/queue entries so
   both shards stop serving deleted events; the janitor replays queued
-  deletes against the historical shard using the strfry binary.
+  deletes against the historical shard using the strfry binary. Address
+  deletions apply through the deletion event's timestamp, so newer versions
+  remain visible. Older queue entries without that timestamp cannot be
+  applied safely to addresses; replay their original kind-5 events to
+  restore those tombstones. An unterminated final queue line must be
+  repaired before new entries can be appended. Janitor dry runs do not
+  advance the acknowledgement or compact the queue.
 - **Control endpoints**: `/_mux/metrics` and `/_mux/debug/goroutines` are
   served only to direct loopback requests; requests proxied through nginx
   (detected by `X-Real-IP`) and public `/metrics` get 404.

@@ -582,6 +582,21 @@ func TestMuxRecentRejectDoesNotQueueKind5(t *testing.T) {
 	}
 }
 
+func TestMuxQueueFailureRejectsKind5(t *testing.T) {
+	const T = 1_000_000
+	tm := startTestMux(t, T, nil, nil, true)
+	if err := os.WriteFile(tm.queue, []byte(`{"unfinished":`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c := tm.dial(t)
+	ev := mkEvent("del", 5, T+1, testAuthor, [][]string{{"e", testID}})
+	sendJSON(t, c, []any{"EVENT", json.RawMessage(ev.Raw)})
+	arr := readMessages(t, c, "", false)[0].([]any)
+	if arr[0] != "OK" || arr[2] != false {
+		t.Fatalf("expected queue failure response, got %v", arr)
+	}
+}
+
 func TestMuxCountSum(t *testing.T) {
 	const T = 1_000_000
 	recent := []*eventMeta{mkEvent("r1", 1, T+1, "", nil), mkEvent("r2", 1, T+2, "", nil)}
