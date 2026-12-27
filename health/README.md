@@ -11,7 +11,7 @@ be called from cron, systemd timers, monitoring agents, or the panel.
 |---|---|---|
 | `warden-stats.py` | Read-only LMDB peek: discernd heartbeat age/status, warden feed sequence + row count, stale LMDB reader slots in strfry/WoT envs, WoT `tru` entry count. | `lmdb` |
 | `relay-selftest.py` | End-to-end write probe: publishes a fresh ephemeral (kind 20001) or persistent (`--kind 1`) event, requires `OK true`, then retrieves it by ID with a REQ before EOSE. Catches silent write-path wedges. | `coincurve`, `websocket-client` |
-| `relay-readprobe.py` | Read-path probe: one broad kind-1 REQ, reports time to first EVENT, count, total time and events/s. | `websocket-client` |
+| `relay-readprobe.py` | Read-path probe: one broad kind-1 REQ, reports time to first EVENT, count, total time, events/s, bytes/s. | `websocket-client` |
 | `relay-llmprobe.py` | OpenAI-compatible LLM endpoint: `GET /models` (reachability + configured model) and a tiny `POST /chat/completions` inference. | stdlib only |
 | `relay-bunkerprobe.py` | Remote signer service: `GET /health` and optionally `GET /npub` with `BUNKER_TOKEN` from the environment. Never POSTs `/sign`. | stdlib only |
 | `relay-status.sh` | One-shot colored panel for `watch -c -n 30 ./relay-status.sh`: spawns the probes above, parses strfry metrics, warden state, logs, sockets, host checks, and appends one JSON record per run. | `bash`, `flock`, probes above |
@@ -52,7 +52,7 @@ Output contracts:
 
 - `warden-stats.py`: `hb_age=.. hb_status=.. feed_seq=.. feed_entries=.. reader_cleared=.. wot_entries=.. wot_reader_cleared=..` (missing pieces omitted)
 - `relay-selftest.py`: `ok <ms>` or `fail <state>: ...`
-- `relay-readprobe.py`: `ok first=<ms> n=<count> total=<ms> rate=<events/s>` or `fail ...`
+- `relay-readprobe.py`: `ok first=<ms> n=<count> total=<ms> rate=<events/s> bytes=<count> bps=<bytes/s>` or `fail ...` (bps is EVENT message bytes per second; the panel shows it as MB/s next to events/s)
 - `relay-llmprobe.py`: `ok models=..ms n=.. model=.. chat=..ms reply=yes` or `fail ...`
 - `relay-bunkerprobe.py`: `ok health=..ms auth=ok|skipped` or `fail ...`
 

@@ -286,17 +286,23 @@ strikes_info() { # $1=strikes log -> "strikes N (Xs)" (empty if absent)
 # render one relay-readprobe.py result. A completed REQ is
 # OK unless it returned nothing or is slow; connect/protocol failures CRIT.
 read_line() { # read_line <probe-output>
-  local out="$1" tag first n total rate
+  local out="$1" tag first n total rate bytes bps bps_txt
   case "$out" in
     ok\ first=*)
-      read -r tag first n total rate <<< "$out"
+      read -r tag first n total rate bytes bps _ <<< "$out"
       first=${first#first=}; n=${n#n=}; total=${total#total=}; rate=${rate#rate=}
+      bps=${bps#bps=}
+      bps_txt=""
+      case "$bps" in
+        ''|*[!0-9]*) ;;
+        *) if [ "$bps" -gt 0 ]; then bps_txt=" $(bwmb "$bps")"; fi ;;
+      esac
       if [ "$n" -eq 0 ]; then
         line warn "read 0 events ${total}ms (empty result?)"
       elif [ "$first" -ge 1000 ] || [ "$rate" -lt 300 ]; then
-        line warn "read slow ${first}ms ${n}/${total}ms ${rate}/s"
+        line warn "read slow ${first}ms ${n}/${total}ms ${rate}/s${bps_txt}"
       else
-        line ok "read ${first}ms ${n}/${total}ms ${rate}/s"
+        line ok "read ${first}ms ${n}/${total}ms ${rate}/s${bps_txt}"
       fi
       ;;
     fail*) line crit "read FAILED: ${out#fail }" ;;
@@ -462,8 +468,12 @@ R1MET=""; R2MET=""
 [ -n "$R2_PID" ] && R2MET=$(curl -s --max-time 2 "${R2_METRICS_URL}" 2>/dev/null)
 l_sent=$(metric_counter "$R1MET" 'nostr_relay_messages_total{verb="EVENT"}')
 m_sent=$(metric_counter "$R2MET" 'nostr_relay_messages_total{verb="EVENT"}')
+l_sent_bytes=$(metric_counter "$R1MET" 'nostr_relay_bytes_sent_total')
+m_sent_bytes=$(metric_counter "$R2MET" 'nostr_relay_bytes_sent_total')
 case "$l_sent" in ''|*[!0-9]*) l_sent="";; esac
 case "$m_sent" in ''|*[!0-9]*) m_sent="";; esac
+case "$l_sent_bytes" in ''|*[!0-9]*) l_sent_bytes="";; esac
+case "$m_sent_bytes" in ''|*[!0-9]*) m_sent_bytes="";; esac
 
 # ---- optional mux metrics / kind-5 deletion queue ----
 R2MUXMET=""
@@ -542,7 +552,7 @@ if ! exec {state_lock_fd}>"$STATE.lock" || ! flock -x "$state_lock_fd"; then
 fi
 now=$(date +%s)
 last_rl=0; last_sh=0; last_rlm=0; last_shm=0; last_lins=0; last_mins=0; last_lseq=0; last_fseq=0; last_ts=0
-last_lsent=0; last_msent=0
+last_lsent=0; last_msent=0; last_lsent_bytes=0; last_msent_bytes=0
 last_mx_hist_down=$mx_hist_down
 last_lephe=""; last_mephe=""
 last_lfsz=0; last_mfsz=0; last_lentries=0; last_mentries=0; l_base_ts=0; m_base_ts=0
@@ -554,6 +564,8 @@ last_nic_rx=0; last_nic_tx=0; last_nic_ts=0
 [ -f "$STATE" ] && . "$STATE"
 case "$last_lsent" in ''|*[!0-9]*) last_lsent=0;; esac
 case "$last_msent" in ''|*[!0-9]*) last_msent=0;; esac
+case "$last_lsent_bytes" in ''|*[!0-9]*) last_lsent_bytes=0;; esac
+case "$last_msent_bytes" in ''|*[!0-9]*) last_msent_bytes=0;; esac
 dt=$(( now - last_ts )); [ "$dt" -lt 1 ] && dt=1
 mx_hist_down_delta=$(( mx_hist_down - ${last_mx_hist_down:-$mx_hist_down} ))
 [ "$mx_hist_down_delta" -lt 0 ] && mx_hist_down_delta=0
@@ -630,6 +642,21 @@ if [ -n "$m_sent" ]; then
     m_sent_rate=$(( (m_sent - last_msent) / dt ))
   else
     m_sent_rate=0
+  fi
+fi
+l_sent_bytes_rate=""; m_sent_bytes_rate=""
+if [ -n "$l_sent_bytes" ]; then
+  if [ "$last_lsent_bytes" -gt 0 ] && [ "$l_sent_bytes" -ge "$last_lsent_bytes" ]; then
+    l_sent_bytes_rate=$(( (l_sent_bytes - last_lsent_bytes) / dt ))
+  else
+    l_sent_bytes_rate=0
+  fi
+fi
+if [ -n "$m_sent_bytes" ]; then
+  if [ "$last_msent_bytes" -gt 0 ] && [ "$m_sent_bytes" -ge "$last_msent_bytes" ]; then
+    m_sent_bytes_rate=$(( (m_sent_bytes - last_msent_bytes) / dt ))
+  else
+    m_sent_bytes_rate=0
   fi
 fi
 
@@ -882,8 +909,8 @@ else
   m_delq_since=""
 fi
 
-l_sent_state=${l_sent:-$last_lsent}; m_sent_state=${m_sent:-$last_msent}
-echo "last_ts=$now last_rl=$l_rl last_sh=$l_sh last_rlm=$m_rl last_shm=$m_sh last_lins=$l_ins last_mins=$m_ins last_lephe=$l_ephe last_mephe=$m_ephe last_lsent=$l_sent_state last_msent=$m_sent_state last_lseq=$l_seq last_fseq=$m_seq last_lfsz=$l_base_out last_mfsz=$m_base_out last_lentries=$l_ent_out last_mentries=$m_ent_out l_base_ts=$l_base_ts_out m_base_ts=$m_base_ts_out last_ldbsz=$l_db_out last_mdbsz=$m_db_out l_db_base_ts=$l_db_ts m_db_base_ts=$m_db_ts l_stall_since=$l_stall_since m_stall_since=$m_stall_since l_ins_stall_since=$l_ins_stall_since m_ins_stall_since=$m_ins_stall_since m_delq_since=$m_delq_since last_mx_hist_down=$mx_hist_down last_nic_rx=$nic_rx_bytes last_nic_tx=$nic_tx_bytes last_nic_ts=$now" > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"
+l_sent_state=${l_sent:-$last_lsent}; m_sent_state=${m_sent:-$last_msent}; l_sentb_state=${l_sent_bytes:-$last_lsent_bytes}; m_sentb_state=${m_sent_bytes:-$last_msent_bytes}
+echo "last_ts=$now last_rl=$l_rl last_sh=$l_sh last_rlm=$m_rl last_shm=$m_sh last_lins=$l_ins last_mins=$m_ins last_lephe=$l_ephe last_mephe=$m_ephe last_lsent=$l_sent_state last_msent=$m_sent_state last_lsent_bytes=$l_sentb_state last_msent_bytes=$m_sentb_state last_lseq=$l_seq last_fseq=$m_seq last_lfsz=$l_base_out last_mfsz=$m_base_out last_lentries=$l_ent_out last_mentries=$m_ent_out l_base_ts=$l_base_ts_out m_base_ts=$m_base_ts_out last_ldbsz=$l_db_out last_mdbsz=$m_db_out l_db_base_ts=$l_db_ts m_db_base_ts=$m_db_ts l_stall_since=$l_stall_since m_stall_since=$m_stall_since l_ins_stall_since=$l_ins_stall_since m_ins_stall_since=$m_ins_stall_since m_delq_since=$m_delq_since last_mx_hist_down=$mx_hist_down last_nic_rx=$nic_rx_bytes last_nic_tx=$nic_tx_bytes last_nic_ts=$now" > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"
 flock -u "$state_lock_fd"
 exec {state_lock_fd}>&-
 
@@ -1313,7 +1340,13 @@ if [ -n "$R1_PID" ] && [ -f "$LLOG" ]; then
     fi
   fi
 fi
-[ -n "$l_sent" ] && line info "sent ${l_sent_rate}/s to clients"
+if [ -n "$l_sent" ]; then
+  if [ -n "$l_sent_bytes_rate" ]; then
+    line info "sent ${l_sent_rate}/s $(bwmb "$l_sent_bytes_rate") to clients"
+  else
+    line info "sent ${l_sent_rate}/s to clients"
+  fi
+fi
 flush_rows
 grp "probes"
 if [ -n "$R1_PID" ]; then
@@ -1556,7 +1589,13 @@ if [ -n "$R2_PID" ] && [ -f "$MLOG" ]; then
     fi
   fi
 fi
-[ -n "$m_sent" ] && line info "sent ${m_sent_rate}/s to clients"
+if [ -n "$m_sent" ]; then
+  if [ -n "$m_sent_bytes_rate" ]; then
+    line info "sent ${m_sent_rate}/s $(bwmb "$m_sent_bytes_rate") to clients"
+  else
+    line info "sent ${m_sent_rate}/s to clients"
+  fi
+fi
 flush_rows
 grp "probes"
 if [ -n "$R2_PID" ]; then
@@ -1901,6 +1940,8 @@ record_stats() {
   json_add lj ephemeral_rate "$l_ephe_rate" num
   json_add lj events_sent_total "$l_sent" num
   json_add lj events_sent_rate "$l_sent_rate" num
+  json_add lj events_sent_bytes_total "$l_sent_bytes" num
+  json_add lj events_sent_bytes_rate "$l_sent_bytes_rate" num
   json_add lj relay_log_mb "$l_szmb" num
   json_add lj db_bytes "$l_dbsz" num
   json_add lj db_bytes_per_hour "$l_db_rate" num
@@ -1980,6 +2021,8 @@ if [ "$R2_ENABLED" = "1" ]; then
   json_add mj ephemeral_rate "$m_ephe_rate" num
   json_add mj events_sent_total "$m_sent" num
   json_add mj events_sent_rate "$m_sent_rate" num
+  json_add mj events_sent_bytes_total "$m_sent_bytes" num
+  json_add mj events_sent_bytes_rate "$m_sent_bytes_rate" num
   json_add mj relay_log_mb "$m_szmb" num
   json_add mj db_bytes "$m_dbsz" num
   json_add mj db_bytes_per_hour "$m_db_rate" num

@@ -105,6 +105,13 @@ class RelayStatusTest(unittest.TestCase):
         self.assertIn("read FAILED: simulated read failure", result.stdout)
         self.assertIn("--wot-db", (self.root / "helpers.log").read_text())
 
+    def test_read_probe_reports_bytes_per_sec(self):
+        self.readprobe.write_text(
+            'print("ok first=2 n=500 total=100 rate=5000 bytes=420000 bps=4200000")\n'
+        )
+        result = self.run_panel()
+        self.assertIn("read 2ms 500/100ms 5000/s 4.2MB/s", result.stdout)
+
     def test_stalls_accumulate_across_short_intervals_and_reset(self):
         for now in (1000, 1010, 1020):
             self.assertNotIn("feed seq stalled", self.run_panel(now).stdout)

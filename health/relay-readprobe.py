@@ -6,9 +6,10 @@ Opens a websocket to a relay's local strfry port, issues one broad REQ
 measures:
   * time to the first EVENT message (REQ response latency)
   * total events received and elapsed time to EOSE (read throughput)
+  * EVENT payload bytes and bytes/s (size-aware read throughput)
 
 Output (stdout, one line):
-  ok first=<ms> n=<count> total=<ms> rate=<events/s>
+  ok first=<ms> n=<count> total=<ms> rate=<events/s> bytes=<count> bps=<bytes/s>
   fail <reason>
 
 Exit 0 on a completed REQ (even if it returned zero events), 1 otherwise.
@@ -46,6 +47,7 @@ def main():
     t0 = time.perf_counter()
     first = None
     n = 0
+    nbytes = 0
     try:
         ws.send(json.dumps(["REQ", SUB_ID, {"kinds": [1], "limit": limit}],
                            separators=(",", ":")))
@@ -55,13 +57,15 @@ def main():
                 print(f"fail timeout after {n} events")
                 return 1
             ws.settimeout(left)
-            msg = json.loads(ws.recv())
+            raw = ws.recv()
+            msg = json.loads(raw)
             if not isinstance(msg, list) or len(msg) < 2:
                 continue
             if msg[0] == "EVENT" and msg[1] == SUB_ID:
                 if first is None:
                     first = time.perf_counter()
                 n += 1
+                nbytes += len(raw.encode("utf-8"))
             elif msg[0] == "EOSE" and msg[1] == SUB_ID:
                 end = time.perf_counter()
                 break
@@ -82,7 +86,9 @@ def main():
     first_ms = (first - t0) * 1000.0 if first is not None else -1.0
     elapsed = end - t0
     rate = int(n / elapsed) if elapsed > 0 else 0
-    print(f"ok first={first_ms:.0f} n={n} total={total_ms:.0f} rate={rate}")
+    bps = int(nbytes / elapsed) if elapsed > 0 else 0
+    print(f"ok first={first_ms:.0f} n={n} total={total_ms:.0f} "
+          f"rate={rate} bytes={nbytes} bps={bps}")
     return 0
 
 
