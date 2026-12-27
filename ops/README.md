@@ -66,6 +66,16 @@ Private two-shard mux lab built from an IP-free replay corpus.
 Lab inputs, outputs, and captures are not committed. Pass paths explicitly
 or via environment variables (`LAB`, `REPO`, `BIN`).
 
+## relay-compact/
+
+`compact-relay-db.sh <relay-dir>` compacts a strfry relay LMDB with
+`strfry compact`, verifies/swap it, and restarts the unit. `--live` copies
+from a live snapshot, pre-syncs the source tail into the snapshot while the
+relay runs, then stops briefly for final tail sync, Event__id index
+reconciliation, swap and restart.
+Helpers: `relay-tail-sync.py`, `relay-event-diff.c`.
+See `relay-compact/README.md`.
+
 ## Service sketches (server-side)
 
 Example systemd unit for the discernd daemon:
