@@ -14,7 +14,9 @@
 #            (last 24h only)                       oc-* rules older than TTL;
 #     daily:  daily_quota_ip lines >=               their comment IS the timestamp;
 #            DAILY_MIN_HITS (last 24h only)        capped at EXPIRY_MAX_PER_RUN)
-#     weekly: weekly_quota_ip lines >=          3. hourly: slip sweep - one
+#     fanout: READFANOUT ban lines >=             3. hourly: slip sweep - one
+#            FANOUT_MIN_HITS (last 24h only)
+#     weekly: weekly_quota_ip lines >=
 #            WEEKLY_MIN_SIGNALS (last 7d,           conntrack -L dump; any
 #            WEEKLY_ENABLED=1)                      banned IP still holding
 #              |                                    entries of any state/port
@@ -360,8 +362,42 @@ else
   log "weekly producer disabled (WEEKLY_ENABLED=0)"
 fi
 
+# ---- producer: read fanout limiter ban requests (last 24h only) ----
+# relay logs append "READFANOUT ban ip=<ip>" after the configured number of
+# per-IP live-fanout pause trips (default 5 in 24h). Only lines within the
+# last 24h count so rotated/stale evidence does not re-ban after unban.
+declare -A FHITS=()
+FCOUNT=0
+if [ -n "${FANOUT_LOGS:-}" ]; then
+  FCUTOFF=$((NOW - 86400))
+  FTHRESH=${FANOUT_MIN_HITS:-1}
+  for w in $FANOUT_LOGS; do
+    [ -f "$w" ] || continue
+    while read -r d t ip; do
+      [ -n "$ip" ] || continue
+      ts=$(date -d "$d $t" +%s 2>/dev/null) || continue
+      [ "$ts" -lt "$FCUTOFF" ] && continue
+      FHITS[$ip]=$(( ${FHITS[$ip]:-0} + 1 ))
+    done < <(grep -aE 'READFANOUT ban ip=' "$w" 2>/dev/null | sed -nE 's/^([0-9]{4}-[0-9]{2}-[0-9]{2}) ([0-9:]{8}).*READFANOUT ban ip=([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+).*/\1 \2 \3/p')
+  done
+  for ip in "${!FHITS[@]}"; do
+    [ "${FHITS[$ip]}" -lt "$FTHRESH" ] && continue
+    if is_protected "$ip"; then log "PRODUCE skip $ip (protected, ${FHITS[$ip]} fanout bans)"; continue; fi
+    [ -n "${BANNED[$ip]:-}" ] && continue
+    if [ "$MODE" = "APPLY" ]; then
+      printf '%s\tfanout\t%s fanout ban request(s)\n' "$ip" "${FHITS[$ip]}" >> "$QUEUE"
+    else
+      log "DRY-RUN would produce fanout-ban $ip (${FHITS[$ip]} request(s))"
+    fi
+    FCOUNT=$((FCOUNT + 1))
+  done
+  [ "$FCOUNT" = "0" ] && log "no fanout-ban candidates at threshold $FTHRESH"
+else
+  log "fanout ban producer disabled (FANOUT_LOGS empty)"
+fi
+
 # ---- consumer: drain queue -> ban ----
-BCOUNT=0; RCOUNTB=0; WCOUNTB=0; DCOUNTB=0; WKCOUNTB=0
+BCOUNT=0; RCOUNTB=0; WCOUNTB=0; DCOUNTB=0; WKCOUNTB=0; FCOUNTB=0
 BANSN=0; DEFER=0
 if [ "$MODE" = "APPLY" ]; then
   if [ -s "$QUEUE" ]; then
@@ -371,7 +407,7 @@ if [ "$MODE" = "APPLY" ]; then
     while IFS=$'\t' read -r ip qtype qdetail; do
       [ -n "$ip" ] || continue
       [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
-      case "$qtype" in conn|req|warden|daily|weekly) ;; *) qtype=conn ;; esac
+      case "$qtype" in conn|req|warden|daily|weekly|fanout) ;; *) qtype=conn ;; esac
       [ -n "${QSEEN[$ip]:-}" ] && continue
       QSEEN[$ip]=1
       if is_protected "$ip"; then log "CONSUME skip $ip (protected!)"; continue; fi
@@ -397,6 +433,7 @@ if [ "$MODE" = "APPLY" ]; then
           warden) WCOUNTB=$((WCOUNTB + 1)) ;;
           daily)  DCOUNTB=$((DCOUNTB + 1)) ;;
           weekly) WKCOUNTB=$((WKCOUNTB + 1)) ;;
+          fanout) FCOUNTB=$((FCOUNTB + 1)) ;;
         esac
       fi
     done < "$QT"
@@ -406,7 +443,7 @@ if [ "$MODE" = "APPLY" ]; then
     log "queue empty"
   fi
 else
-  log "DRY-RUN queue drain skipped (queue would gain $((CCOUNT + RCOUNT + WCOUNT + DCOUNT + WKCOUNT)) line(s) this run)"
+  log "DRY-RUN queue drain skipped (queue would gain $((CCOUNT + RCOUNT + WCOUNT + DCOUNT + WKCOUNT + FCOUNT)) line(s) this run)"
 fi
 
 # ---- consumer: kill sweep ----
@@ -438,5 +475,5 @@ for ip in "${!KILL[@]}"; do
   fi
 done
 
-log "--- run end (banned: $BCOUNT conn + $RCOUNTB req + $WCOUNTB warden + $DCOUNTB daily + $WKCOUNTB weekly, deferred: $DEFER, killed: $KC conns across $KIPS ips, slip-purged: $SLIPC entries across $SLIPI ips, expired: $EXPIRED, expiry-deferred: $EXPIRY_DEFERRED) ---"
+log "--- run end (banned: $BCOUNT conn + $RCOUNTB req + $WCOUNTB warden + $DCOUNTB daily + $WKCOUNTB weekly + $FCOUNTB fanout, deferred: $DEFER, killed: $KC conns across $KIPS ips, slip-purged: $SLIPC entries across $SLIPI ips, expired: $EXPIRED, expiry-deferred: $EXPIRY_DEFERRED) ---"
 exit 0

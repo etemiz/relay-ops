@@ -347,6 +347,30 @@ render_writer_metrics() { # $1=metrics text
   line info "writer p95 ${p}/${w}ms b${b:-?}"
 }
 
+render_fanout_stats() { # $1=mode $2=ing $3=per $4=glb $5=att $6=drop_s $7=pauses $8=bans $9=overflow $10=near $11=win_ov $12=win_drop_s $13=win_pauses $14=win_bans $15=win_near $16=top_ratio $17=top_ip
+  [ -n "${1:-}" ] || return 0
+  local mode="$1" ing="$2" per="$3" glb="$4" att="$5" drop_s="$6" pauses="$7" bans="$8" ov="$9" near="${10}" wov="${11}" wdrop="${12}" wpau="${13}" wban="${14}" wnear="${15}" tratio="${16}" tip="${17}"
+  local warn_drop="${FANOUT_WARN_DROP_S:-1000}" warn_ov="${FANOUT_WARN_OVERFLOW:-50000}"
+  if [ "$mode" = "observe" ]; then
+    if [ "${wban:-0}" -gt 0 ] || [ "${wpau:-0}" -gt 0 ] || [ "${wov:-0}" -gt 0 ] || [ "${wdrop:-0}" -gt 0 ] || [ "${wnear:-0}" -gt 0 ]; then
+      line info "fanout observe shadow would-drop max ${wdrop:-0}/s sum_overflow ${wov:-0} frames pauses ${wpau:-0} bans ${wban:-0} near ${wnear:-0} (no live drops)"
+    else
+      line ok "fanout observe att ${att:-0}/s budget ${per:-0}/${glb:-0} clean"
+    fi
+  elif [ "${wban:-0}" -gt 0 ]; then
+    line crit "fanout enforce bans ${wban} in window (pauses ${wpau:-0})"
+  elif [ "${wpau:-0}" -gt 0 ] || [ "${wov:-0}" -ge "$warn_ov" ] || [ "${wdrop:-0}" -ge "$warn_drop" ] || [ "${wnear:-0}" -gt 0 ]; then
+    line warn "fanout enforce maxdrop ${wdrop:-0}/s sum_overflow ${wov:-0} frames pauses ${wpau:-0} near ${wnear:-0}"
+  elif [ "${wov:-0}" -gt 0 ] || [ "${wdrop:-0}" -gt 0 ]; then
+    line info "fanout enforce maxdrop ${wdrop:-0}/s sum_overflow ${wov:-0} frames (below warn threshold)"
+  else
+    line ok "fanout enforce att ${att:-0}/s budget ${per:-0}/${glb:-0} clean"
+  fi
+  if awk -v r="${tratio:-0}" 'BEGIN{exit !(r>0.8)}'; then
+    line warn "fanout top IP ${tip:-?} ratio ${tratio} of per-IP budget"
+  fi
+}
+
 # distributed write-flood visibility. Counts per-IP policy
 # rejections in the last 60s so a wave is visible even when no single IP
 # crosses the ban threshold. Display only, not an enforcement rule.
@@ -611,8 +635,67 @@ flood_stats() { # $1=log  -> newline-separated rl= sh= ins= ephe= szmb= top= (on
   top=$(grep -a "REQ per-IP rate-limit" "$lg" 2>/dev/null | tail -200 | grep -oa "ip=[0-9.]*" | sort | uniq -c | sort -rn | head -1)
   printf "rl='%s'\nsh='%s'\nins='%s'\nephe='%s'\nszmb='%s'\ntop='%s'\n" "${rl:-0}" "${sh:-0}" "${ins:-0}" "${ephe:-0}" $(( ${sz:-0} / 1048576 )) "$top"
 }
+# Read-fanout limiter summaries/top ratios from the last 5 minutes of relay
+# logs. Works for both observe (shadow) and enforce modes. Outputs shell
+# assignments for eval.
+fanout_log_stats() { # $1=log -> mode/ing/per/glb/att/drop_s/pauses/bans/overflow/near + win_* + top_*
+  local lg="$1"
+  [ -f "$lg" ] || {
+    printf "mode=''\ning=''\nper=''\nglb=''\natt=''\ndrop_s=''\npauses=''\nbans=''\noverflow=''\nnear=''\nwin_ov=0\nwin_drop_s=0\nwin_pauses=0\nwin_bans=0\nwin_near=0\ntop_ratio=0\ntop_ip=''\n"
+    return
+  }
+  tail -c 24000000 "$lg" 2>/dev/null | awk -v now="$(date +%s)" '
+    function line_epoch(ts, tm) {
+      return mktime(substr(ts,1,4)" "substr(ts,6,2)" "substr(ts,9,2)" "substr(tm,1,2)" "substr(tm,4,2)" "int(substr(tm,7,2)))
+    }
+    /READFANOUT summary/ {
+      t = line_epoch($1, $2)
+      if (t < now-300) next
+      mode=""; ing=0; per=0; glb=0; att=0; drop_s=0; pauses=0; bans=0; ov=0; near=0
+      for (i=1;i<=NF;i++) {
+        if ($i ~ /^mode=/) { split($i,a,"="); mode=a[2] }
+        else if ($i ~ /^ingress_s=/) { split($i,a,"="); ing=a[2]+0 }
+        else if ($i ~ /^per_ip_budget_s=/) { split($i,a,"="); per=a[2]+0 }
+        else if ($i ~ /^global_budget_s=/) { split($i,a,"="); glb=a[2]+0 }
+        else if ($i ~ /^attempted_frames_s=/) { split($i,a,"="); att=a[2]+0 }
+        else if ($i ~ /^dropped_frames_s=/) { split($i,a,"="); drop_s=a[2]+0 }
+        else if ($i ~ /^pauses=/) { split($i,a,"="); pauses=a[2]+0 }
+        else if ($i ~ /^bans=/) { split($i,a,"="); bans=a[2]+0 }
+        else if ($i ~ /^global_overflow_frames=/) { split($i,a,"="); ov=a[2]+0 }
+        else if ($i ~ /^near_notices=/) { split($i,a,"="); near=a[2]+0 }
+      }
+      if (prev_mode != "" && mode != prev_mode) {
+        win_ov=0; win_drop_s=0; win_pauses=0; win_bans=0; win_near=0; top_ratio=0; top_ip=""
+      }
+      prev_mode=mode
+      last_mode=mode; last_ing=ing; last_per=per; last_glb=glb; last_att=att
+      last_drop_s=drop_s; last_pauses=pauses; last_bans=bans; last_ov=ov; last_near=near
+      win_ov += ov; if (drop_s > win_drop_s) win_drop_s=drop_s
+      win_pauses += pauses; win_bans += bans; win_near += near
+    }
+    /READFANOUT top / {
+      t = line_epoch($1, $2)
+      if (t < now-300) next
+      ip=""; ratio=0
+      for (i=1;i<=NF;i++) {
+        if ($i ~ /^ip=/) { split($i,a,"="); ip=a[2] }
+        else if ($i ~ /^ratio=/) { split($i,a,"="); ratio=a[2]+0 }
+      }
+      if (ratio > top_ratio) { top_ratio=ratio; top_ip=ip }
+    }
+    END {
+      printf "mode='%s'\ning=%d\nper=%d\nglb=%d\natt=%d\ndrop_s=%d\npauses=%d\nbans=%d\noverflow=%d\nnear=%d\nwin_ov=%d\nwin_drop_s=%d\nwin_pauses=%d\nwin_bans=%d\nwin_near=%d\ntop_ratio=%.3f\ntop_ip='%s'\n",
+        last_mode, last_ing, last_per, last_glb, last_att, last_drop_s, last_pauses, last_bans, last_ov, last_near,
+        win_ov, win_drop_s, win_pauses, win_bans, win_near, top_ratio, top_ip
+    }'
+}
+
 eval $(flood_stats "$LLOG" | sed 's/^/l_/')
 eval $(flood_stats "$MLOG" | sed 's/^/m_/')
+l_fan_mode=""; l_fan_ing=0; l_fan_per=0; l_fan_glb=0; l_fan_att=0; l_fan_drop_s=0; l_fan_pauses=0; l_fan_bans=0; l_fan_overflow=0; l_fan_near=0; l_fan_win_ov=0; l_fan_win_drop_s=0; l_fan_win_pauses=0; l_fan_win_bans=0; l_fan_win_near=0; l_fan_top_ratio=0; l_fan_top_ip=""
+m_fan_mode=""; m_fan_ing=0; m_fan_per=0; m_fan_glb=0; m_fan_att=0; m_fan_drop_s=0; m_fan_pauses=0; m_fan_bans=0; m_fan_overflow=0; m_fan_near=0; m_fan_win_ov=0; m_fan_win_drop_s=0; m_fan_win_pauses=0; m_fan_win_bans=0; m_fan_win_near=0; m_fan_top_ratio=0; m_fan_top_ip=""
+eval $(fanout_log_stats "$LLOG" | sed 's/^/l_fan_/')
+eval $(fanout_log_stats "$MLOG" | sed 's/^/m_fan_/')
 l_rl_rate=$(( (l_rl - last_rl) / dt ));  [ "$l_rl_rate" -lt 0 ] && l_rl_rate=0
 l_sh_rate=$(( (l_sh - last_sh) / dt ));  [ "$l_sh_rate" -lt 0 ] && l_sh_rate=0
 m_rl_rate=$(( (m_rl - last_rlm) / dt )); [ "$m_rl_rate" -lt 0 ] && m_rl_rate=0
@@ -1026,18 +1109,18 @@ ct_pct=0; [ "$ct_max" -gt 0 ] && ct_pct=$(( ct_count * 100 / ct_max ))
 # state-file delta and is rotation-safe. A 1MB tail bounds the scan. Ban
 # burst WARN at BANS_WARN_HOUR and loop staleness WARN at BAN_LOOP_STALE_S
 # (one root systemd unit the panel otherwise cannot see die).
-b_h=0; b_c=0; b_r=0; b_w=0; b_d=0; b_k=0; b_le=""
+b_h=0; b_c=0; b_r=0; b_w=0; b_d=0; b_k=0; b_f=0; b_le=""
 if [ "$ENABLE_BANS" = "1" ] && [ -f "$BAN_LOG" ]; then
   bcut=$(date -d '1 hour ago' '+%F %T')
   eval "$(tail -c 1048576 "$BAN_LOG" 2>/dev/null | awk -v c="$bcut" '
-    BEGIN{bh=0;bc=0;br=0;bw=0;bd=0;bk=0;le=""}
+    BEGIN{bh=0;bc=0;br=0;bw=0;bd=0;bk=0;bf=0;le=""}
     /--- run end/ {le=$1 FS $2}
     $3=="BANNED" && $1 FS $2 >= c {
       bh++
       t=$NF; sub(/\]$/,"",t)
-      if(t=="conn")bc++; else if(t=="req")br++; else if(t=="warden")bw++; else if(t=="daily")bd++; else if(t=="weekly")bk++
+      if(t=="conn")bc++; else if(t=="req")br++; else if(t=="warden")bw++; else if(t=="daily")bd++; else if(t=="weekly")bk++; else if(t=="fanout")bf++
     }
-    END{printf "b_h=%d b_c=%d b_r=%d b_w=%d b_d=%d b_k=%d b_le=\"%s\"\n", bh, bc, br, bw, bd, bk, le}
+    END{printf "b_h=%d b_c=%d b_r=%d b_w=%d b_d=%d b_k=%d b_f=%d b_le=\"%s\"\n", bh, bc, br, bw, bd, bk, bf, le}
   ')"
 fi
 b_age=""
@@ -1347,6 +1430,7 @@ if [ -n "$l_sent" ]; then
     line info "sent ${l_sent_rate}/s to clients"
   fi
 fi
+render_fanout_stats "$l_fan_mode" "$l_fan_ing" "$l_fan_per" "$l_fan_glb" "$l_fan_att" "$l_fan_drop_s" "$l_fan_pauses" "$l_fan_bans" "$l_fan_overflow" "$l_fan_near" "$l_fan_win_ov" "$l_fan_win_drop_s" "$l_fan_win_pauses" "$l_fan_win_bans" "$l_fan_win_near" "$l_fan_top_ratio" "$l_fan_top_ip"
 flush_rows
 grp "probes"
 if [ -n "$R1_PID" ]; then
@@ -1596,6 +1680,7 @@ if [ -n "$m_sent" ]; then
     line info "sent ${m_sent_rate}/s to clients"
   fi
 fi
+render_fanout_stats "$m_fan_mode" "$m_fan_ing" "$m_fan_per" "$m_fan_glb" "$m_fan_att" "$m_fan_drop_s" "$m_fan_pauses" "$m_fan_bans" "$m_fan_overflow" "$m_fan_near" "$m_fan_win_ov" "$m_fan_win_drop_s" "$m_fan_win_pauses" "$m_fan_win_bans" "$m_fan_win_near" "$m_fan_top_ratio" "$m_fan_top_ip"
 flush_rows
 grp "probes"
 if [ -n "$R2_PID" ]; then
@@ -1853,7 +1938,7 @@ flush_rows
 if [ "$ENABLE_BANS" = "1" ]; then
 grp "bans" "$M"
 if [ -f "$BAN_LOG" ]; then
-  line info "bans ${b_h}/h (c$b_c r$b_r w$b_w d$b_d w$b_k)"
+  line info "bans ${b_h}/h (c$b_c r$b_r w$b_w d$b_d k$b_k f$b_f)"
   [ "$b_h" -ge "$BANS_WARN_HOUR" ] && line warn "ban burst: $b_h bans in the last hour - attack wave or over-banning? (flood-ban.log)"
   if [ -z "$b_age" ]; then
     line warn "flood-ban-loop: no run end found in log tail - loop dead before the tail? (systemctl status flood-ban-loop)"
@@ -1942,6 +2027,16 @@ record_stats() {
   json_add lj events_sent_rate "$l_sent_rate" num
   json_add lj events_sent_bytes_total "$l_sent_bytes" num
   json_add lj events_sent_bytes_rate "$l_sent_bytes_rate" num
+  json_add lj fanout_mode "$l_fan_mode" str
+  json_add lj fanout_ingress_s "$l_fan_ing" num
+  json_add lj fanout_per_ip_budget_s "$l_fan_per" num
+  json_add lj fanout_global_budget_s "$l_fan_glb" num
+  json_add lj fanout_attempted_s "$l_fan_att" num
+  json_add lj fanout_drop_max_s "$l_fan_win_drop_s" num
+  json_add lj fanout_overflow_5m "$l_fan_win_ov" num
+  json_add lj fanout_pauses_5m "$l_fan_win_pauses" num
+  json_add lj fanout_bans_5m "$l_fan_win_bans" num
+  json_add lj fanout_top_ratio "$l_fan_top_ratio" num
   json_add lj relay_log_mb "$l_szmb" num
   json_add lj db_bytes "$l_dbsz" num
   json_add lj db_bytes_per_hour "$l_db_rate" num
@@ -2023,6 +2118,16 @@ if [ "$R2_ENABLED" = "1" ]; then
   json_add mj events_sent_rate "$m_sent_rate" num
   json_add mj events_sent_bytes_total "$m_sent_bytes" num
   json_add mj events_sent_bytes_rate "$m_sent_bytes_rate" num
+  json_add mj fanout_mode "$m_fan_mode" str
+  json_add mj fanout_ingress_s "$m_fan_ing" num
+  json_add mj fanout_per_ip_budget_s "$m_fan_per" num
+  json_add mj fanout_global_budget_s "$m_fan_glb" num
+  json_add mj fanout_attempted_s "$m_fan_att" num
+  json_add mj fanout_drop_max_s "$m_fan_win_drop_s" num
+  json_add mj fanout_overflow_5m "$m_fan_win_ov" num
+  json_add mj fanout_pauses_5m "$m_fan_win_pauses" num
+  json_add mj fanout_bans_5m "$m_fan_win_bans" num
+  json_add mj fanout_top_ratio "$m_fan_top_ratio" num
   json_add mj relay_log_mb "$m_szmb" num
   json_add mj db_bytes "$m_dbsz" num
   json_add mj db_bytes_per_hour "$m_db_rate" num
@@ -2103,6 +2208,7 @@ fi
   json_add sj bans_warden "$b_w" num
   json_add sj bans_daily "$b_d" num
   json_add sj bans_weekly "$b_k" num
+  json_add sj bans_fanout "$b_f" num
   json_add sj ban_loop_age_s "$b_age" num
   json_add sj disk_pct "$dfout" num
   json_add sj mem_total_kb "$mem_total" num
