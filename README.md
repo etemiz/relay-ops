@@ -74,6 +74,7 @@ deploy to mom -> soak/watch -> only then consider lol.
 | **bunker** | Python | Separate-machine HTTP signer for kind-1984 reports. Holds the relay identity `NSEC`; the relay box never does. Structurally scoped to kind-1984 only. |
 | **iprep** | Python | Long-term IP reputation ledger built from discernd's confirmed `score_log` findings, keyed by /32 and /24, with crash-safe cursors. Policy consumption is specified in `docs/iprep.md`. |
 | **health** | Bash + Python | Standalone health probes (LMDB heartbeat/feed/readers, write + read self-tests, LLM/bunker reachability) and a configurable terminal status panel with per-run JSON stats. See `health/README.md`. |
+| **conformance** | Python | Isolated relay protocol/policy conformance suite: NIP-01/02/09/11/28/40/42/45/70/77, limits, fanout modes, and write-plugin checks against temporary loopback relays. See `conformance/README.md`. |
 | **sim** | Python | Replay harness: pushes historical event dumps through old and new policies, diffs verdicts, LLM-audits diffs, produces confusion matrices and go/no-go reports. |
 
 ## Data flow details
@@ -112,6 +113,7 @@ bunker/           remote kind-1984 signer service
 iprep/            long-term IP reputation daemon + tests
 bansuite/         ufw flood-ban producer/consumer scripts
 health/           health probes + configurable terminal status panel
+conformance/      isolated relay conformance suite (NIP + policy limits)
 sim/              replay/diff/audit/report tooling
 tests/e2e/        full warden <-> discernd <-> mock LLM integration tests
 ops/              secret scan, split migration, split-lab, runbooks
